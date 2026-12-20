@@ -1324,7 +1324,6 @@ function mountSessionScreen() {
         </div>
         <div class="topbar-actions">
           <button id="btn-diff" class="icon-btn">Diff</button>
-          <button id="btn-model" class="icon-btn">模型</button>
           <button id="btn-stop" class="icon-btn danger" style="display:none">停止</button>
         </div>
       </div>
@@ -1338,15 +1337,31 @@ function mountSessionScreen() {
       <div id="session-action-dock"></div>
 
       <div class="composer">
-        <div id="img-preview-row" class="img-preview-row" style="display:none"></div>
-        <div class="composer-row">
-          <label class="icon-btn" style="cursor:pointer;padding:0 8px" title="选择相册/拍照">
-            📷
-            <input id="img-file" type="file" accept="image/*" style="display:none" />
-          </label>
-          <button id="btn-paste-img" type="button" class="icon-btn" style="padding:0 8px" title="粘贴剪贴板截图">📋</button>
+        <div class="composer-card">
+          <div id="img-preview-row" class="img-preview-row" style="display:none"></div>
           <textarea id="prompt-input" rows="1" placeholder="输入指令或追问..."></textarea>
-          <button id="btn-submit" type="button" class="send-btn">发送</button>
+          <div class="composer-toolbar">
+            <div class="composer-tools-left">
+              <label class="composer-icon-btn" title="选择相册/拍照">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <path d="M12 5v14M5 12h14"/>
+                </svg>
+                <input id="img-file" type="file" accept="image/*" style="display:none" />
+              </label>
+              <button id="btn-paste-img" type="button" class="composer-icon-btn" title="粘贴剪贴板截图">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="8" y="2" width="8" height="4" rx="1"/>
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+                </svg>
+              </button>
+              <button id="btn-model" type="button" class="composer-model-btn" title="切换模型">
+                <span id="composer-model-label" class="model-label">模型</span>
+              </button>
+            </div>
+            <div class="composer-tools-right">
+              <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送"></button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1397,7 +1412,8 @@ function mountSessionScreen() {
   const ta = document.getElementById('prompt-input')
   const autoResize = () => {
     ta.style.height = 'auto'
-    ta.style.height = `${Math.min(140, Math.max(40, ta.scrollHeight))}px`
+    ta.style.height = `${Math.min(140, Math.max(28, ta.scrollHeight))}px`
+    updateSessionTopbarAndSendBtn()
   }
   ta.addEventListener('input', autoResize)
   ta.addEventListener('focus', () => {
@@ -1504,13 +1520,23 @@ function updateSessionTopbarAndSendBtn() {
   const title = document.getElementById('session-title')
   const stopBtn = document.getElementById('btn-stop')
   const submitBtn = document.getElementById('btn-submit')
+  const modelLabel = document.getElementById('composer-model-label')
   const ta = document.getElementById('prompt-input')
   if (dot) dot.className = `dot ${state.activeSessionRunning ? 'ok pulse' : state.hostOnline ? 'ok' : 'err'}`
   if (title) title.textContent = state.activeSessionTitle
   if (stopBtn) stopBtn.style.display = state.activeSessionRunning ? '' : 'none'
+  if (modelLabel) {
+    modelLabel.textContent = state.activeModel?.model || '模型'
+  }
   if (submitBtn) {
-    submitBtn.textContent = state.activeSessionRunning ? '插嘴' : '发送'
-    submitBtn.className = state.activeSessionRunning ? 'send-btn steer' : 'send-btn'
+    const hasContent = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
+    if (state.activeSessionRunning) {
+      submitBtn.textContent = '插嘴'
+      submitBtn.className = 'send-btn steer'
+    } else {
+      submitBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>'
+      submitBtn.className = hasContent ? 'send-btn' : 'send-btn empty'
+    }
   }
   if (ta) {
     ta.placeholder = state.activeSessionRunning ? '输入纠偏 / 排队消息...' : '输入指令或追问...'
@@ -1527,9 +1553,11 @@ function updateImagePreviewRow() {
   if (state.pendingImages.length === 0) {
     row.style.display = 'none'
     row.innerHTML = ''
+    updateSessionTopbarAndSendBtn()
     return
   }
   row.style.display = 'flex'
+  updateSessionTopbarAndSendBtn()
   row.innerHTML = state.pendingImages.map((im, i) => `
     <div class="img-thumb">
       <img src="${im.previewUrl}" data-preview-img="${i}" style="cursor:pointer" />
@@ -1956,6 +1984,7 @@ function updateSheetRoot() {
         state.activeModel = res?.selected || { provider: el.dataset.pickProvider, model: el.dataset.pickModel }
         state.sheet = null
         updateSheetRoot()
+        updateSessionTopbarAndSendBtn()
       } catch (err) {
         alert(err?.message || '切换模型失败')
       }

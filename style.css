@@ -668,40 +668,121 @@ html, body {
 /* Composer */
 .composer {
   flex: none;
-  padding: 8px 10px calc(10px + var(--safe-bottom));
+  padding: 6px 12px calc(10px + var(--safe-bottom));
   background: var(--bg);
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 #app.kb-open .composer {
   padding-bottom: 8px;
 }
 
-.composer-row {
+.composer-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 10px 12px 8px;
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 8px;
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.22);
+  transition: border-color 0.15s ease;
+}
+@media (prefers-color-scheme: light) {
+  .composer-card {
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.06);
+  }
+}
+.composer-card:focus-within {
+  border-color: var(--accent);
 }
 
-.composer textarea {
-  flex: 1;
-  min-height: 40px;
+.composer-card textarea {
+  width: 100%;
+  min-height: 28px;
   max-height: 140px;
-  padding: 9px 13px;
-  border-radius: 16px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 2px 2px;
+  border: none;
+  background: transparent;
   color: var(--text);
-  font-size: 15px;
-  line-height: 1.4;
+  font-size: 16px;
+  line-height: 1.45;
   font-family: inherit;
   resize: none;
   outline: none;
   overflow-y: auto;
 }
-.composer textarea:focus { border-color: var(--accent); }
+.composer-card textarea::placeholder {
+  color: var(--text-2);
+}
+
+.composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.composer-tools-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.composer-tools-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.composer-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex: none;
+  transition: background 0.15s ease;
+}
+.composer-icon-btn:active {
+  background: var(--surface-2);
+}
+.composer-icon-btn svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+.composer-model-btn {
+  height: 32px;
+  max-width: 150px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 0.15s ease;
+}
+.composer-model-btn:active {
+  background: var(--surface-2);
+}
+.composer-model-btn .model-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .steps-group {
   align-self: flex-start;
@@ -747,29 +828,47 @@ html, body {
 }
 
 .send-btn {
-  min-width: 58px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 999px;
   border: none;
   background: var(--accent);
   color: #fff;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
-  padding: 0 14px;
+  padding: 0;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: opacity 0.15s ease, transform 0.1s ease;
 }
-.send-btn.steer { background: #d97706; }
+.send-btn:active { transform: scale(0.94); }
+.send-btn.empty { opacity: 0.38; }
+.send-btn svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+.send-btn.steer {
+  width: auto;
+  padding: 0 12px;
+  background: #d97706;
+  opacity: 1;
+}
 
 .img-preview-row {
   display: flex;
   gap: 8px;
   overflow-x: auto;
+  padding-bottom: 2px;
 }
 .img-thumb {
   position: relative;
-  width: 54px;
-  height: 54px;
-  border-radius: 8px;
+  width: 76px;
+  height: 76px;
+  border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--border);
   flex: none;
@@ -777,15 +876,19 @@ html, body {
 .img-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .img-thumb button {
   position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 18px;
-  height: 18px;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
   border-radius: 999px;
   border: none;
-  background: rgba(0,0,0,0.75);
+  background: rgba(0,0,0,0.68);
   color: #fff;
-  font-size: 11px;
+  font-size: 13px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
 }
 
