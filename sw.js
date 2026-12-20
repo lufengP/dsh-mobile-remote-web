@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dsh-mobile-remote-v20'
+const CACHE_NAME = 'dsh-mobile-remote-v21'
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())

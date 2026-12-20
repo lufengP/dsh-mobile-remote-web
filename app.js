@@ -1582,15 +1582,16 @@ function mountSessionScreen() {
     }
   })
 
+  let isSending = false
   document.getElementById('btn-submit').addEventListener('click', async () => {
+    if (isSending) return
     const text = ta.value.trim()
     if (!text && state.pendingImages.length === 0) return
     const mode = state.activeSessionRunning ? 'steer' : 'queue'
     const images = state.pendingImages.map(({ name, mediaType, dataBase64 }) => ({ name, mediaType, dataBase64 }))
-    ta.value = ''
-    autoResize()
-    state.pendingImages = []
-    updateImagePreviewRow()
+    const submitBtn = document.getElementById('btn-submit')
+    isSending = true
+    if (submitBtn) submitBtn.disabled = true
     try {
       await sendRpc('rpc/session-prompt', {
         sessionId: state.activeSessionId,
@@ -1599,9 +1600,16 @@ function mountSessionScreen() {
         images,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       })
+      ta.value = ''
+      autoResize()
+      state.pendingImages = []
+      updateImagePreviewRow()
       scrollChatBottom(true)
     } catch (err) {
       alert(err?.message || '发送失败')
+    } finally {
+      isSending = false
+      if (submitBtn) submitBtn.disabled = false
     }
   })
 
