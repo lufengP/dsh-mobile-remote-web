@@ -637,18 +637,27 @@ let modelCatalogPromise = null
 
 function normalizeModelRef(ref) {
   if (!ref) return null
-  if (typeof ref === 'string') return { provider: '', model: ref }
-  if (typeof ref === 'object' && ref.model) return { provider: ref.provider || '', model: String(ref.model) }
+  if (typeof ref === 'string') return { provider: '', model: ref, reasoningEffort: '' }
+  if (typeof ref === 'object' && ref.model) {
+    return {
+      provider: ref.provider || '',
+      model: String(ref.model),
+      reasoningEffort: ref.reasoningEffort ? String(ref.reasoningEffort) : '',
+    }
+  }
   return null
 }
 
-function resolveModelDisplayName() {
+function resolveActiveModelInfo() {
   let provider = state.activeModel?.provider || ''
   let modelId = state.activeModel?.model || ''
+  let reasoningEffort = state.activeModel?.reasoningEffort || ''
   if (!modelId) {
     for (let i = state.items.length - 1; i >= 0; i--) {
       if (state.items[i]?.model) {
         modelId = String(state.items[i].model)
+        if (!provider && state.items[i]?.provider) provider = String(state.items[i].provider)
+        if (!reasoningEffort && state.items[i]?.reasoningEffort) reasoningEffort = String(state.items[i].reasoningEffort)
         break
       }
     }
@@ -656,8 +665,11 @@ function resolveModelDisplayName() {
   if (!modelId && state.modelCatalog?.default?.model) {
     provider = state.modelCatalog.default.provider || ''
     modelId = String(state.modelCatalog.default.model)
+    if (!reasoningEffort && state.modelCatalog.default.reasoningEffort) {
+      reasoningEffort = String(state.modelCatalog.default.reasoningEffort)
+    }
   }
-  if (!modelId) return '模型'
+  let modelObj = null
   const groups = state.modelCatalog?.groups || state.modelCatalog?.providers || []
   for (const g of groups) {
     const gid = g.id || g.provider || ''
@@ -665,11 +677,38 @@ function resolveModelDisplayName() {
     for (const m of g.models || []) {
       const mid = typeof m === 'string' ? m : m.id
       if (mid === modelId) {
-        return typeof m === 'string' ? m : (m.name || m.label || m.id)
+        modelObj = typeof m === 'string' ? { id: m, name: m } : m
+        if (!provider && gid) provider = gid
+        break
+      }
+    }
+    if (modelObj) break
+  }
+  const modelLabel = modelObj ? (modelObj.name || modelObj.label || modelObj.id) : (modelId || '模型')
+  const efforts = Array.isArray(modelObj?.reasoning?.efforts) ? modelObj.reasoning.efforts : []
+  let effectiveEffort = reasoningEffort
+  if (efforts.length > 0) {
+    if (!effectiveEffort || !efforts.some((e) => e.id === effectiveEffort)) {
+      const def = state.modelCatalog?.default
+      if (def?.model === modelId && def?.reasoningEffort && efforts.some((e) => e.id === def.reasoningEffort)) {
+        effectiveEffort = def.reasoningEffort
+      } else if (modelObj?.reasoning?.defaultEffort && efforts.some((e) => e.id === modelObj.reasoning.defaultEffort)) {
+        effectiveEffort = modelObj.reasoning.defaultEffort
+      } else {
+        effectiveEffort = efforts[0].id
       }
     }
   }
-  return modelId
+  const effortObj = efforts.find((e) => e.id === effectiveEffort) || null
+  const effortLabel = effortObj ? (effortObj.name || effortObj.id) : effectiveEffort
+  return {
+    provider,
+    modelId,
+    modelLabel,
+    reasoningEffort: effectiveEffort,
+    effortLabel,
+    efforts,
+  }
 }
 
 function ensureModelCatalog() {
@@ -1411,6 +1450,9 @@ function mountSessionScreen() {
               <button id="btn-model" type="button" class="composer-model-btn" title="切换模型">
                 <span id="composer-model-label" class="model-label">模型</span>
               </button>
+              <button id="btn-effort" type="button" class="composer-effort-btn" title="切换推理强度 (Effort)" style="display:none">
+                <span id="composer-effort-label" class="effort-label"></span>
+              </button>
             </div>
             <div class="composer-tools-right">
               <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送"></button>
@@ -1462,6 +1504,7 @@ function mountSessionScreen() {
   })
   document.getElementById('btn-diff').addEventListener('click', () => openDiffSheet())
   document.getElementById('btn-model').addEventListener('click', () => openModelSheet())
+  document.getElementById('btn-effort').addEventListener('click', () => openEffortSheet())
 
   const ta = document.getElementById('prompt-input')
   const autoResize = () => {
@@ -1575,12 +1618,23 @@ function updateSessionTopbarAndSendBtn() {
   const stopBtn = document.getElementById('btn-stop')
   const submitBtn = document.getElementById('btn-submit')
   const modelLabel = document.getElementById('composer-model-label')
+  const effortBtn = document.getElementById('btn-effort')
+  const effortLabel = document.getElementById('composer-effort-label')
   const ta = document.getElementById('prompt-input')
   if (dot) dot.className = `dot ${state.activeSessionRunning ? 'ok pulse' : state.hostOnline ? 'ok' : 'err'}`
   if (title) title.textContent = state.activeSessionTitle
   if (stopBtn) stopBtn.style.display = state.activeSessionRunning ? '' : 'none'
+  const modelInfo = resolveActiveModelInfo()
   if (modelLabel) {
-    modelLabel.textContent = resolveModelDisplayName()
+    modelLabel.textContent = modelInfo.modelLabel
+  }
+  if (effortBtn && effortLabel) {
+    if (modelInfo.efforts.length > 0) {
+      effortBtn.style.display = ''
+      effortLabel.textContent = modelInfo.effortLabel || 'Effort'
+    } else {
+      effortBtn.style.display = 'none'
+    }
   }
   if (submitBtn) {
     const hasContent = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
@@ -1940,6 +1994,40 @@ async function openModelSheet() {
   }
 }
 
+async function openEffortSheet() {
+  if (!state.modelCatalog) {
+    state.sheet = { kind: 'effort', loading: true }
+    updateSheetRoot()
+    try {
+      state.modelCatalog = await sendRpc('rpc/models')
+    } catch (err) {
+      state.sheet = { kind: 'effort', loading: false, error: err?.message || '读取推理强度列表失败' }
+      updateSheetRoot()
+      return
+    }
+  }
+  state.sheet = { kind: 'effort', loading: false }
+  updateSheetRoot()
+}
+
+async function selectModelAndEffort(provider, model, reasoningEffort) {
+  const payload = {
+    sessionId: state.activeSessionId,
+    provider,
+    model,
+  }
+  if (reasoningEffort) payload.reasoningEffort = reasoningEffort
+  const res = await sendRpc('rpc/session-select-model', payload)
+  state.activeModel = normalizeModelRef(res?.selected) || {
+    provider,
+    model,
+    reasoningEffort: reasoningEffort || '',
+  }
+  state.sheet = null
+  updateSheetRoot()
+  updateSessionTopbarAndSendBtn()
+}
+
 function updateSheetRoot() {
   const root = document.getElementById('sheet-root')
   if (!root) return
@@ -1984,8 +2072,10 @@ function updateSheetRoot() {
     else if (state.sheet.error) body = `<div style="color:var(--red);padding:12px">${esc(state.sheet.error)}</div>`
     else {
       const groups = state.sheet.data?.groups || state.sheet.data?.providers || []
-      const curProvider = state.activeModel?.provider || state.sheet.data?.default?.provider || ''
-      const curModel = state.activeModel?.model || state.sheet.data?.default?.model || ''
+      const curInfo = resolveActiveModelInfo()
+      const curProvider = curInfo.provider
+      const curModel = curInfo.modelId
+      const curEffort = curInfo.reasoningEffort
       body = groups.map((p) => `
         <div style="margin-bottom:14px">
           <div class="ws-name" style="margin-bottom:6px">${esc(p.name || p.label || p.id || p.provider)}</div>
@@ -1995,10 +2085,44 @@ function updateSheetRoot() {
             const desc = typeof m === 'object' && m.description ? m.description : ''
             const pid = p.id || p.provider
             const isCur = pid === curProvider && mid === curModel
-            return `<button class="q-opt ${isCur ? 'selected' : ''}" data-pick-provider="${esc(pid)}" data-pick-model="${esc(mid)}"><strong>${esc(label)}${isCur ? ' ✓' : ''}</strong><div style="font-size:11.5px;color:var(--text-2)">${esc(pid)} / ${esc(mid)}${desc ? ` · ${esc(desc.slice(0, 50))}` : ''}</div></button>`
+            const efforts = typeof m === 'object' && Array.isArray(m.reasoning?.efforts) ? m.reasoning.efforts : []
+            const defaultEffort = typeof m === 'object' ? (m.reasoning?.defaultEffort || '') : ''
+            const activeEff = isCur ? curEffort : ''
+            const pickDefaultEff = isCur ? (curEffort || defaultEffort) : defaultEffort
+            const effortChipsHtml = efforts.length > 0
+              ? `<div class="model-effort-chips">${efforts.map((ef) => `
+                  <button type="button" class="effort-chip ${isCur && ef.id === activeEff ? 'selected' : ''}" data-pick-provider="${esc(pid)}" data-pick-model="${esc(mid)}" data-pick-effort="${esc(ef.id)}">${esc(ef.name || ef.id)}</button>
+                `).join('')}</div>`
+              : ''
+            return `
+              <div class="model-opt-card ${isCur ? 'selected' : ''}">
+                <button type="button" class="model-opt-main" data-pick-provider="${esc(pid)}" data-pick-model="${esc(mid)}" data-pick-effort="${esc(pickDefaultEff)}">
+                  <strong>${esc(label)}${isCur ? ' ✓' : ''}</strong>
+                  <div style="font-size:11.5px;color:var(--text-2)">${esc(pid)} / ${esc(mid)}${desc ? ` · ${esc(desc.slice(0, 50))}` : ''}</div>
+                </button>
+                ${effortChipsHtml}
+              </div>
+            `
           }).join('')}
         </div>
       `).join('') || '<div style="color:var(--text-2);padding:16px">未发现可用模型</div>'
+    }
+  } else if (state.sheet.kind === 'effort') {
+    const curInfo = resolveActiveModelInfo()
+    title = `推理强度 · ${esc(curInfo.modelLabel)}`
+    if (state.sheet.loading) body = '<div style="color:var(--text-2);padding:20px;text-align:center">加载中...</div>'
+    else if (state.sheet.error) body = `<div style="color:var(--red);padding:12px">${esc(state.sheet.error)}</div>`
+    else if (!curInfo.efforts.length) body = '<div style="color:var(--text-2);padding:16px">当前模型不支持切换推理强度</div>'
+    else {
+      body = curInfo.efforts.map((ef) => {
+        const isCur = ef.id === curInfo.reasoningEffort
+        return `
+          <button type="button" class="q-opt ${isCur ? 'selected' : ''}" data-pick-provider="${esc(curInfo.provider)}" data-pick-model="${esc(curInfo.modelId)}" data-pick-effort="${esc(ef.id)}">
+            <strong>${esc(ef.name || ef.id)}${isCur ? ' ✓' : ''}</strong>
+            ${ef.description ? `<div style="font-size:11.5px;color:var(--text-2)">${esc(ef.description)}</div>` : ''}
+          </button>
+        `
+      }).join('')
     }
   }
 
@@ -2036,15 +2160,11 @@ function updateSheetRoot() {
   root.querySelectorAll('[data-pick-model]').forEach((el) => {
     el.addEventListener('click', async () => {
       try {
-        const res = await sendRpc('rpc/session-select-model', {
-          sessionId: state.activeSessionId,
-          provider: el.dataset.pickProvider,
-          model: el.dataset.pickModel,
-        })
-        state.activeModel = res?.selected || { provider: el.dataset.pickProvider, model: el.dataset.pickModel }
-        state.sheet = null
-        updateSheetRoot()
-        updateSessionTopbarAndSendBtn()
+        await selectModelAndEffort(
+          el.dataset.pickProvider,
+          el.dataset.pickModel,
+          el.dataset.pickEffort || undefined,
+        )
       } catch (err) {
         alert(err?.message || '切换模型失败')
       }
