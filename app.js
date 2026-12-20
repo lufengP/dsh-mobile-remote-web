@@ -611,8 +611,10 @@ const state = {
   activeSessionId: null,
   activeSessionTitle: '',
   activeSessionRunning: false,
+  activeSessionCursor: 0,
   activeModel: null,
   modelCatalog: null,
+  overviewHash: '',
   items: [],
   streamText: '',
   streamReasoning: '',
@@ -634,6 +636,141 @@ let heartbeatTimer = null
 const rpcPending = new Map()
 let rpcCounter = 0
 let modelCatalogPromise = null
+
+// ---------------------------------------------------------------------------
+// Local-First IndexedDB Cache (Overview, Sessions, Model Catalog, Drafts)
+// ---------------------------------------------------------------------------
+const CACHE_DB_NAME = 'dsh-mobile-remote-cache-v1'
+const MAX_CACHED_SESSIONS = 30
+let cacheDbPromise = null
+
+function openCacheDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null)
+  if (cacheDbPromise) return cacheDbPromise
+  cacheDbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(CACHE_DB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'key' })
+        if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions', { keyPath: 'sessionId' })
+        if (!db.objectStoreNames.contains('drafts')) db.createObjectStore('drafts', { keyPath: 'sessionId' })
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+  return cacheDbPromise
+}
+
+async function cacheGet(storeName, key) {
+  const db = await openCacheDb()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly')
+      const req = tx.objectStore(storeName).get(key)
+      req.onsuccess = () => resolve(req.result || null)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function cachePut(storeName, value) {
+  const db = await openCacheDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite')
+      tx.objectStore(storeName).put(value)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
+async function cacheDelete(storeName, key) {
+  const db = await openCacheDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite')
+      tx.objectStore(storeName).delete(key)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
+async function cachePruneSessions() {
+  const db = await openCacheDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction('sessions', 'readwrite')
+      const store = tx.objectStore('sessions')
+      const req = store.getAll()
+      req.onsuccess = () => {
+        const rows = req.result || []
+        if (rows.length > MAX_CACHED_SESSIONS) {
+          rows.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+          for (const old of rows.slice(0, rows.length - MAX_CACHED_SESSIONS)) {
+            store.delete(old.sessionId)
+          }
+        }
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
+async function cacheClearAll() {
+  const db = await openCacheDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(['meta', 'sessions', 'drafts'], 'readwrite')
+      tx.objectStore('meta').clear()
+      tx.objectStore('sessions').clear()
+      tx.objectStore('drafts').clear()
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => resolve()
+    } catch {
+      resolve()
+    }
+  })
+}
+
+function persistActiveSessionCache() {
+  if (!state.activeSessionId) return
+  cachePut('sessions', {
+    sessionId: state.activeSessionId,
+    title: state.activeSessionTitle,
+    cursor: state.activeSessionCursor,
+    items: state.items.slice(-120),
+    activeModel: state.activeModel,
+    updatedAt: Date.now(),
+  }).then(() => cachePruneSessions())
+}
+
+function mergeItemsBySeq(existing, incoming) {
+  if (!incoming || incoming.length === 0) return existing
+  const byKey = new Map()
+  for (const it of existing) byKey.set(`${it.seq}:${it.kind}`, it)
+  for (const it of incoming) byKey.set(`${it.seq}:${it.kind}`, it)
+  return Array.from(byKey.values()).sort((a, b) => (a.seq || 0) - (b.seq || 0))
+}
 
 function normalizeModelRef(ref) {
   if (!ref) return null
@@ -716,6 +853,7 @@ function ensureModelCatalog() {
   modelCatalogPromise = sendRpc('rpc/models')
     .then((data) => {
       state.modelCatalog = data
+      cachePut('meta', { key: 'modelCatalog', data, updatedAt: Date.now() })
       updateSessionTopbarAndSendBtn()
     })
     .catch(() => {})
@@ -923,11 +1061,15 @@ function handleHostMessage(msg) {
   if (msg.type === 'event/session-item' && msg.sessionId === state.activeSessionId && msg.item) {
     const exists = state.items.some((it) => it.seq === msg.item.seq && it.kind === msg.item.kind)
     if (!exists) {
-      state.items.push(msg.item)
+      state.items = mergeItemsBySeq(state.items, [msg.item])
+      if (msg.item.seq && msg.item.seq > state.activeSessionCursor) {
+        state.activeSessionCursor = msg.item.seq
+      }
       if (msg.item.kind === 'assistant') {
         state.streamText = ''
         state.streamReasoning = ''
       }
+      persistActiveSessionCache()
       updateSessionMessages()
       updateSessionStream()
       scrollChatBottom()
@@ -970,13 +1112,26 @@ function handleHostMessage(msg) {
 
 async function refreshOverview() {
   try {
-    const data = await sendRpc('rpc/overview')
+    const data = await sendRpc('rpc/overview', { sinceHash: state.overviewHash || undefined })
+    if (data.unchanged) {
+      state.errorBanner = ''
+      return
+    }
+    state.overviewHash = data.hash || ''
     state.workspaces = data.workspaces || []
     state.sessions = data.sessions || []
     state.pendingApprovals = data.pendingApprovals || []
     state.pendingQuestions = data.pendingQuestions || []
     state.safeMode = Boolean(data.safeMode)
     state.errorBanner = ''
+    cachePut('meta', {
+      key: 'overview',
+      hash: state.overviewHash,
+      workspaces: state.workspaces,
+      sessions: state.sessions,
+      safeMode: state.safeMode,
+      updatedAt: Date.now(),
+    })
     if (state.view === 'overview') renderOverviewView()
   } catch (err) {
     state.errorBanner = err?.message || '拉取状态失败'
@@ -992,18 +1147,54 @@ async function openSession(sessionId, title = '') {
   state.activeSessionTitle = title || found?.title || sessionId.slice(0, 12)
   if (switching) {
     state.items = []
+    state.activeSessionCursor = 0
     state.streamText = ''
     state.streamReasoning = ''
     state.activeTools = []
     state.activeModel = null
     state.sheet = null
     mountSessionScreen()
+
+    // 0ms Local-First render from IndexedDB cache + restore draft
+    const [cached, draft] = await Promise.all([
+      cacheGet('sessions', sessionId),
+      cacheGet('drafts', sessionId),
+    ])
+    if (state.activeSessionId !== sessionId) return
+    if (cached) {
+      state.items = Array.isArray(cached.items) ? cached.items : []
+      state.activeSessionCursor = Number(cached.cursor) || 0
+      if (cached.activeModel) state.activeModel = normalizeModelRef(cached.activeModel)
+      updateSessionTopbarAndSendBtn()
+      updateSessionMessages()
+      scrollChatBottom(true)
+    }
+    if (draft?.text) {
+      const ta = document.getElementById('prompt-input')
+      if (ta && !ta.value) {
+        ta.value = draft.text
+        ta.dispatchEvent(new Event('input'))
+      }
+    }
   }
   ensureModelCatalog()
 
   try {
-    const data = await sendRpc('rpc/session-open', { sessionId, maxMessages: 80 })
-    state.items = data.items || []
+    const data = await sendRpc('rpc/session-open', {
+      sessionId,
+      maxMessages: 80,
+      sinceSeq: state.activeSessionCursor || 0,
+    })
+    if (state.activeSessionId !== sessionId) return
+    const prevLen = state.items.length
+    if (data.syncMode === 'delta') {
+      if (Array.isArray(data.items) && data.items.length > 0) {
+        state.items = mergeItemsBySeq(state.items, data.items)
+      }
+    } else {
+      state.items = data.items || []
+    }
+    state.activeSessionCursor = Math.max(state.activeSessionCursor, Number(data.cursor) || 0)
     state.activeSessionRunning = Boolean(data.state?.running)
     state.activeModel = normalizeModelRef(data.currentModel)
     for (const a of data.pendingApprovals || []) {
@@ -1012,11 +1203,14 @@ async function openSession(sessionId, title = '') {
     for (const q of data.pendingQuestions || []) {
       if (!state.pendingQuestions.some((x) => x.id === q.id)) state.pendingQuestions.push(q)
     }
+    persistActiveSessionCache()
     updateSessionTopbarAndSendBtn()
-    updateSessionMessages()
+    if (data.syncMode !== 'delta' || state.items.length !== prevLen) {
+      updateSessionMessages()
+      scrollChatBottom(true)
+    }
     updateSessionStream()
     updateSessionActionDock()
-    scrollChatBottom(true)
   } catch (err) {
     state.errorBanner = err?.message || '打开会话失败'
     updateSessionMessages()
@@ -1360,8 +1554,9 @@ function renderOverviewView() {
   })
   document.getElementById('btn-unpair')?.addEventListener('click', () => {
     if (!confirm('确定解除与当前电脑的配对？')) return
-    localStorage.removeItem(STORAGE_KEY)
-    state.pairing = null
+      localStorage.removeItem(STORAGE_KEY)
+      cacheClearAll()
+      state.pairing = null
     if (ws) { try { ws.close() } catch {}; ws = null }
     renderPairView()
   })
@@ -1507,12 +1702,23 @@ function mountSessionScreen() {
   document.getElementById('btn-effort').addEventListener('click', () => openEffortSheet())
 
   const ta = document.getElementById('prompt-input')
+  let draftTimer = null
   const autoResize = () => {
     ta.style.height = 'auto'
     ta.style.height = `${Math.min(140, Math.max(28, ta.scrollHeight))}px`
     updateSessionTopbarAndSendBtn()
   }
-  ta.addEventListener('input', autoResize)
+  ta.addEventListener('input', () => {
+    autoResize()
+    clearTimeout(draftTimer)
+    const sid = state.activeSessionId
+    const val = ta.value
+    draftTimer = setTimeout(() => {
+      if (!sid) return
+      if (val) cachePut('drafts', { sessionId: sid, text: val, updatedAt: Date.now() })
+      else cacheDelete('drafts', sid)
+    }, 250)
+  })
   ta.addEventListener('focus', () => {
     document.getElementById('app')?.classList.add('kb-open')
     setTimeout(() => scrollChatBottom(), 120)
@@ -1602,6 +1808,7 @@ function mountSessionScreen() {
       })
       ta.value = ''
       autoResize()
+      if (state.activeSessionId) cacheDelete('drafts', state.activeSessionId)
       state.pendingImages = []
       updateImagePreviewRow()
       scrollChatBottom(true)
@@ -1991,6 +2198,7 @@ async function openModelSheet() {
   try {
     const data = await sendRpc('rpc/models')
     state.modelCatalog = data
+    cachePut('meta', { key: 'modelCatalog', data, updatedAt: Date.now() })
     state.sheet = { kind: 'models', loading: false, data }
     updateSheetRoot()
     updateSessionTopbarAndSendBtn()
@@ -2216,6 +2424,16 @@ window.addEventListener('online', () => {
 if (!state.pairing) renderPairView()
 else {
   renderOverviewView()
+  Promise.all([cacheGet('meta', 'overview'), cacheGet('meta', 'modelCatalog')]).then(([ov, mc]) => {
+    if (mc?.data && !state.modelCatalog) state.modelCatalog = mc.data
+    if (ov && state.sessions.length === 0) {
+      state.overviewHash = ov.hash || ''
+      state.workspaces = ov.workspaces || []
+      state.sessions = ov.sessions || []
+      state.safeMode = Boolean(ov.safeMode)
+      if (state.view === 'overview') renderOverviewView()
+    }
+  })
   connectRelay()
 }
 
