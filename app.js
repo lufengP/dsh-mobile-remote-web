@@ -612,6 +612,7 @@ const state = {
   activeSessionTitle: '',
   activeSessionRunning: false,
   activeModel: null,
+  modelCatalog: null,
   items: [],
   streamText: '',
   streamReasoning: '',
@@ -632,6 +633,57 @@ let reconnectTimer = null
 let heartbeatTimer = null
 const rpcPending = new Map()
 let rpcCounter = 0
+let modelCatalogPromise = null
+
+function normalizeModelRef(ref) {
+  if (!ref) return null
+  if (typeof ref === 'string') return { provider: '', model: ref }
+  if (typeof ref === 'object' && ref.model) return { provider: ref.provider || '', model: String(ref.model) }
+  return null
+}
+
+function resolveModelDisplayName() {
+  let provider = state.activeModel?.provider || ''
+  let modelId = state.activeModel?.model || ''
+  if (!modelId) {
+    for (let i = state.items.length - 1; i >= 0; i--) {
+      if (state.items[i]?.model) {
+        modelId = String(state.items[i].model)
+        break
+      }
+    }
+  }
+  if (!modelId && state.modelCatalog?.default?.model) {
+    provider = state.modelCatalog.default.provider || ''
+    modelId = String(state.modelCatalog.default.model)
+  }
+  if (!modelId) return '模型'
+  const groups = state.modelCatalog?.groups || state.modelCatalog?.providers || []
+  for (const g of groups) {
+    const gid = g.id || g.provider || ''
+    if (provider && gid && gid !== provider) continue
+    for (const m of g.models || []) {
+      const mid = typeof m === 'string' ? m : m.id
+      if (mid === modelId) {
+        return typeof m === 'string' ? m : (m.name || m.label || m.id)
+      }
+    }
+  }
+  return modelId
+}
+
+function ensureModelCatalog() {
+  if (state.modelCatalog || modelCatalogPromise || !state.hostOnline) return
+  modelCatalogPromise = sendRpc('rpc/models')
+    .then((data) => {
+      state.modelCatalog = data
+      updateSessionTopbarAndSendBtn()
+    })
+    .catch(() => {})
+    .finally(() => {
+      modelCatalogPromise = null
+    })
+}
 
 function defaultRelayUrl() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -904,15 +956,17 @@ async function openSession(sessionId, title = '') {
     state.streamText = ''
     state.streamReasoning = ''
     state.activeTools = []
+    state.activeModel = null
     state.sheet = null
     mountSessionScreen()
   }
+  ensureModelCatalog()
 
   try {
     const data = await sendRpc('rpc/session-open', { sessionId, maxMessages: 80 })
     state.items = data.items || []
     state.activeSessionRunning = Boolean(data.state?.running)
-    state.activeModel = data.currentModel || null
+    state.activeModel = normalizeModelRef(data.currentModel)
     for (const a of data.pendingApprovals || []) {
       if (!state.pendingApprovals.some((x) => x.id === a.id)) state.pendingApprovals.push(a)
     }
@@ -1526,7 +1580,7 @@ function updateSessionTopbarAndSendBtn() {
   if (title) title.textContent = state.activeSessionTitle
   if (stopBtn) stopBtn.style.display = state.activeSessionRunning ? '' : 'none'
   if (modelLabel) {
-    modelLabel.textContent = state.activeModel?.model || '模型'
+    modelLabel.textContent = resolveModelDisplayName()
   }
   if (submitBtn) {
     const hasContent = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
@@ -1868,15 +1922,21 @@ async function openDiffSheet(seq) {
 }
 
 async function openModelSheet() {
-  state.sheet = { kind: 'models', loading: true, data: null }
+  state.sheet = state.modelCatalog
+    ? { kind: 'models', loading: false, data: state.modelCatalog }
+    : { kind: 'models', loading: true, data: null }
   updateSheetRoot()
   try {
     const data = await sendRpc('rpc/models')
+    state.modelCatalog = data
     state.sheet = { kind: 'models', loading: false, data }
     updateSheetRoot()
+    updateSessionTopbarAndSendBtn()
   } catch (err) {
-    state.sheet = { kind: 'models', loading: false, error: err?.message || '读取模型列表失败' }
-    updateSheetRoot()
+    if (!state.modelCatalog) {
+      state.sheet = { kind: 'models', loading: false, error: err?.message || '读取模型列表失败' }
+      updateSheetRoot()
+    }
   }
 }
 
