@@ -633,6 +633,11 @@ let cipher = null
 let ws = null
 let reconnectTimer = null
 let heartbeatTimer = null
+let pongTimeoutTimer = null
+let pendingProbeRefresh = false
+const WS_HEARTBEAT_MS = 15000
+const WS_PONG_TIMEOUT_MS = 6000
+const WS_RESUME_PROBE_MS = 3000
 const rpcPending = new Map()
 let rpcCounter = 0
 let modelCatalogPromise = null
@@ -890,10 +895,59 @@ function sendRpc(type, payload = {}, timeoutMs = 20000) {
   })
 }
 
+function clearPongTimer() {
+  if (pongTimeoutTimer) { clearTimeout(pongTimeoutTimer); pongTimeoutTimer = null }
+}
+
+function rejectAllPendingRpc(message) {
+  for (const [reqId, entry] of rpcPending.entries()) {
+    clearTimeout(entry.timer)
+    rpcPending.delete(reqId)
+    entry.reject(new Error(message))
+  }
+}
+
+function forceReconnect(sock) {
+  if (ws !== sock) return
+  clearPongTimer()
+  pendingProbeRefresh = false
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+  ws = null
+  try { sock.close() } catch {}
+  state.wsState = 'disconnected'
+  state.hostOnline = false
+  rejectAllPendingRpc('连接已断开，正在重连...')
+  updateUi('status')
+  connectRelay()
+}
+
+function sendPingProbe(timeoutMs = WS_PONG_TIMEOUT_MS, refreshOnPong = false) {
+  if (!state.pairing) return
+  if (!ws || ws.readyState !== 1) {
+    connectRelay()
+    return
+  }
+  const sock = ws
+  if (refreshOnPong) pendingProbeRefresh = true
+  if (!pongTimeoutTimer) {
+    pongTimeoutTimer = setTimeout(() => {
+      pongTimeoutTimer = null
+      forceReconnect(sock)
+    }, timeoutMs)
+  }
+  try {
+    sock.send(JSON.stringify({ kind: 'ping', ts: Date.now() }))
+  } catch {
+    forceReconnect(sock)
+  }
+}
+
 async function connectRelay() {
   if (!state.pairing) return
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
   if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+  clearPongTimer()
+  pendingProbeRefresh = false
   if (ws) { try { ws.close() } catch {}; ws = null }
 
   state.wsState = 'connecting'
@@ -913,15 +967,21 @@ async function connectRelay() {
     sock.addEventListener('open', () => {
       if (ws !== sock) return
       state.wsState = 'connected'
+      state.errorBanner = ''
       heartbeatTimer = setInterval(() => {
-        if (ws && ws.readyState === 1) ws.send(JSON.stringify({ kind: 'ping', ts: Date.now() }))
-      }, 25000)
+        sendPingProbe(WS_PONG_TIMEOUT_MS, false)
+      }, WS_HEARTBEAT_MS)
       syncExistingPushSubscription()
       updateUi('status')
     })
 
     sock.addEventListener('message', async (ev) => {
       if (ws !== sock) return
+      clearPongTimer()
+      if (pendingProbeRefresh) {
+        pendingProbeRefresh = false
+        if (state.hostOnline) refreshCurrentView()
+      }
       let frame
       try { frame = JSON.parse(ev.data) } catch { return }
       if (frame.kind === 'pong') return
@@ -947,7 +1007,10 @@ async function connectRelay() {
       ws = null
       state.wsState = 'disconnected'
       state.hostOnline = false
+      clearPongTimer()
+      pendingProbeRefresh = false
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null }
+      rejectAllPendingRpc('连接已断开，正在重连...')
       updateUi('status')
       reconnectTimer = setTimeout(connectRelay, 2500)
     })
@@ -2413,12 +2476,11 @@ if (window.visualViewport) {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.pairing) {
-    if (!ws || ws.readyState !== 1) connectRelay()
-    else refreshCurrentView()
+    sendPingProbe(WS_RESUME_PROBE_MS, true)
   }
 })
 window.addEventListener('online', () => {
-  if (state.pairing && (!ws || ws.readyState !== 1)) connectRelay()
+  if (state.pairing) sendPingProbe(WS_RESUME_PROBE_MS, true)
 })
 
 if (!state.pairing) renderPairView()
