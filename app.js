@@ -832,12 +832,12 @@ function resolveActiveModelInfo() {
       } else if (modelObj?.reasoning?.defaultEffort && efforts.some((e) => e.id === modelObj.reasoning.defaultEffort)) {
         effectiveEffort = modelObj.reasoning.defaultEffort
       } else {
-        effectiveEffort = efforts[0].id
+        effectiveEffort = ''
       }
     }
   }
   const effortObj = efforts.find((e) => e.id === effectiveEffort) || null
-  const effortLabel = effortObj ? (effortObj.name || effortObj.id) : effectiveEffort
+  const effortLabel = effortObj ? (effortObj.name || effortObj.id) : (effectiveEffort || 'Effort')
   return {
     provider,
     modelId,
