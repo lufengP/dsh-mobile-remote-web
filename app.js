@@ -641,6 +641,7 @@ const WS_RESUME_PROBE_MS = 3000
 const rpcPending = new Map()
 let rpcCounter = 0
 let modelCatalogPromise = null
+let modelCatalogFresh = false
 
 // ---------------------------------------------------------------------------
 // Local-First IndexedDB Cache (Overview, Sessions, Model Catalog, Drafts)
@@ -842,7 +843,7 @@ function resolveActiveModelInfo() {
     }
   }
   const effortObj = efforts.find((e) => e.id === effectiveEffort) || null
-  const effortLabel = effortObj ? (effortObj.name || effortObj.id) : (effectiveEffort || 'Effort')
+  const effortLabel = effortObj ? (effortObj.name || effortObj.id) : (effectiveEffort || '默认')
   return {
     provider,
     modelId,
@@ -854,10 +855,11 @@ function resolveActiveModelInfo() {
 }
 
 function ensureModelCatalog() {
-  if (state.modelCatalog || modelCatalogPromise || !state.hostOnline) return
+  if ((state.modelCatalog && modelCatalogFresh) || modelCatalogPromise || !state.hostOnline) return
   modelCatalogPromise = sendRpc('rpc/models')
     .then((data) => {
       state.modelCatalog = data
+      modelCatalogFresh = true
       cachePut('meta', { key: 'modelCatalog', data, updatedAt: Date.now() })
       updateSessionTopbarAndSendBtn()
     })
@@ -1118,6 +1120,13 @@ function handleHostMessage(msg) {
     state.streamText = ''
     state.streamReasoning = ''
     updateSessionStream()
+    return
+  }
+
+  if (msg.type === 'event/session-model' && msg.sessionId === state.activeSessionId && msg.model) {
+    state.activeModel = normalizeModelRef(msg.model)
+    persistActiveSessionCache()
+    updateSessionTopbarAndSendBtn()
     return
   }
 
@@ -1909,7 +1918,7 @@ function updateSessionTopbarAndSendBtn() {
   if (effortBtn && effortLabel) {
     if (modelInfo.efforts.length > 0) {
       effortBtn.style.display = ''
-      effortLabel.textContent = modelInfo.effortLabel || 'Effort'
+      effortLabel.textContent = modelInfo.effortLabel || '默认'
     } else {
       effortBtn.style.display = 'none'
     }
@@ -2261,6 +2270,7 @@ async function openModelSheet() {
   try {
     const data = await sendRpc('rpc/models')
     state.modelCatalog = data
+    modelCatalogFresh = true
     cachePut('meta', { key: 'modelCatalog', data, updatedAt: Date.now() })
     state.sheet = { kind: 'models', loading: false, data }
     updateSheetRoot()
@@ -2279,11 +2289,15 @@ async function openEffortSheet() {
     updateSheetRoot()
     try {
       state.modelCatalog = await sendRpc('rpc/models')
+      modelCatalogFresh = true
+      cachePut('meta', { key: 'modelCatalog', data: state.modelCatalog, updatedAt: Date.now() })
     } catch (err) {
       state.sheet = { kind: 'effort', loading: false, error: err?.message || '读取推理强度列表失败' }
       updateSheetRoot()
       return
     }
+  } else if (!modelCatalogFresh && state.hostOnline) {
+    ensureModelCatalog()
   }
   state.sheet = { kind: 'effort', loading: false }
   updateSheetRoot()
@@ -2302,6 +2316,7 @@ async function selectModelAndEffort(provider, model, reasoningEffort) {
     model,
     reasoningEffort: reasoningEffort || '',
   }
+  persistActiveSessionCache()
   state.sheet = null
   updateSheetRoot()
   updateSessionTopbarAndSendBtn()
