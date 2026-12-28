@@ -7,6 +7,8 @@
  * - Preserves #r=&k= in Safari so iOS "Add to Home Screen" auto-pairs standalone PWA
  */
 
+import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=30'
+
 const STORAGE_KEY = 'dsh_mobile_remote_pairing_v1'
 const HKDF_SALT = new TextEncoder().encode('dsh-mobile-remote-v1')
 const INFO_H2M = new TextEncoder().encode('host->mobile')
@@ -616,6 +618,7 @@ const state = {
   activeSessionRunning: false,
   activeSessionCursor: 0,
   activeSessionReady: false,
+  overviewNotice: '',
   activeQueue: [],
   canUnqueue: false,
   activeReading: null,
@@ -662,6 +665,10 @@ let queueChange = 0
 let readAck = null
 let readFrame = null
 let refreshOverviewList = null
+let overviewRequest = 0
+const archiveRequests = new Set()
+const sendingSessions = new Set()
+const pendingDraftWrites = new Map()
 
 const ASTRA_BUDGET_PRESET_ID = 'astra-budget'
 const ASTRA_HIGH_SELECTION = {
@@ -1296,8 +1303,10 @@ function handleHostMessage(msg) {
 }
 
 async function refreshOverview() {
+  const request = ++overviewRequest
   try {
     const data = await sendRpc('rpc/overview', { sinceHash: state.overviewHash || undefined })
+    if (request !== overviewRequest) return
     ensurePresets()
     if (data.unchanged) {
       state.errorBanner = ''
@@ -1320,6 +1329,7 @@ async function refreshOverview() {
     })
     if (state.view === 'overview') renderOverviewView()
   } catch (err) {
+    if (request !== overviewRequest) return
     state.errorBanner = err?.message || '拉取状态失败'
     if (state.view === 'overview') renderOverviewView()
   }
@@ -1333,6 +1343,7 @@ async function openSession(sessionId, title = '') {
   state.activeSessionTitle = title || found?.title || sessionId.slice(0, 12)
   if (switching) {
     sessionViewGeneration++
+    state.overviewNotice = ''
     state.items = []
     state.pendingImages = []
     state.activeSessionRunning = Boolean(found?.running)
@@ -1434,6 +1445,16 @@ async function openSession(sessionId, title = '') {
   }
 }
 
+function returnToOverview() {
+  document.getElementById('prompt-input')?.blur()
+  sessionViewGeneration++
+  state.view = 'overview'
+  state.activeSessionId = null
+  state.sheet = null
+  renderOverviewView()
+  void refreshOverview()
+}
+
 async function refreshCurrentView() {
   if (!state.hostOnline) return
   if (state.view === 'session' && state.activeSessionId) {
@@ -1479,7 +1500,7 @@ function scheduleReadAcknowledgement() {
     const throughTurn = reading?.completedTurn
     if (generation !== sessionViewGeneration || state.view !== 'session' || !sessionId || !state.activeSessionReady ||
         !state.hostOnline || document.visibilityState !== 'visible' || !document.hasFocus() || state.sheet ||
-        document.querySelector('.lightbox') || !isChatAtTail() ||
+        document.querySelector('.lightbox, #composer-tools-dialog[open]') || !isChatAtTail() ||
         !(throughTurn > reading?.readTurn) || throughTurn > state.renderedThroughTurn || readAck?.sessionId === sessionId) return
     const ack = { sessionId }
     readAck = ack
@@ -1625,10 +1646,8 @@ function renderOverviewView() {
   const statusText = state.hostOnline ? '电脑在线' : state.wsState === 'connected' ? '等待电脑上线' : '重连中...'
   const totalPending = state.pendingApprovals.length + state.pendingQuestions.length
 
-  const byId = new Map(state.sessions.map((s) => [s.sessionId, s]))
-  const assigned = new Set()
-
   const buildWsListHtml = () => {
+    const byId = new Map(state.sessions.map((s) => [s.sessionId, s]))
     const q = String(state.searchQuery || '').trim().toLowerCase()
     const matchesQuery = (sess, wsTitle = '') => {
       if (!q) return true
@@ -1714,6 +1733,7 @@ function renderOverviewView() {
         </div>
       </div>
       <div class="scroll">
+        <div id="overview-status" class="composer-status" role="status">${esc(state.overviewNotice)}</div>
         <div class="search-wrap">
           <input id="overview-search" class="search-input" type="search" placeholder="🔍 搜索会话标题或工作区..." value="${esc(state.searchQuery)}" />
           <button id="overview-search-clear" type="button" class="search-clear" style="${state.searchQuery ? '' : 'display:none'}">×</button>
@@ -1734,7 +1754,9 @@ function renderOverviewView() {
   const bindOverviewListEvents = (container) => {
     if (!container) return
     container.querySelectorAll('[data-open-session]').forEach((el) => {
-      el.addEventListener('click', () => openSession(el.dataset.openSession))
+      el.addEventListener('click', () => {
+        if (!archiveRequests.has(el.dataset.openSession)) openSession(el.dataset.openSession)
+      })
     })
     container.querySelectorAll('[data-new-ws]').forEach((el) => {
       el.addEventListener('click', async () => {
@@ -1784,6 +1806,7 @@ function renderOverviewView() {
     if (clr) clr.style.display = state.searchQuery ? '' : 'none'
   }
   refreshOverviewList = refreshListOnly
+  bindSessionSwipe(document.getElementById('overview-list'))
 
   const searchEl = document.getElementById('overview-search')
   if (searchEl) {
@@ -1851,7 +1874,8 @@ function renderOverviewView() {
 function renderSessionCard(s) {
   const pending = state.pendingApprovals.filter((a) => a.sessionId === s.sessionId).length +
     state.pendingQuestions.filter((q) => q.sessionId === s.sessionId).length
-  return `
+  const eligible = state.hostOnline && s.canArchiveEmpty === true && !s.running && pending === 0
+  const card = `
     <button type="button" class="session-card" data-open-session="${esc(s.sessionId)}">
       <span class="session-main">
         <span class="session-title">
@@ -1864,6 +1888,156 @@ function renderSessionCard(s) {
       ${pending > 0 ? `<span class="badge-red">${pending} 待处理</span>` : '<span aria-hidden="true" style="color:var(--text-2)">›</span>'}
     </button>
   `
+  if (!eligible) return card
+  const id = esc(s.sessionId)
+  return `<div class="session-swipe" style="--swipe-width:${SESSION_SWIPE_WIDTH}px">
+    <div class="session-swipe-front">${card}
+      <button type="button" class="session-swipe-toggle" aria-label="会话操作：${esc(s.title)}" aria-expanded="false" aria-controls="archive-${id}">⋯</button>
+    </div>
+    <button type="button" class="session-swipe-archive" id="archive-${id}" data-archive-session="${id}" hidden${archiveRequests.has(s.sessionId) ? ' disabled' : ''}>归档</button>
+  </div>`
+}
+
+function bindSessionSwipe(list) {
+  let tracking = null
+  let suppressTap = false
+  const setOpen = (row, open) => {
+    row.classList.toggle('revealed', open)
+    row.querySelector('.session-swipe-toggle').setAttribute('aria-expanded', String(open))
+    row.querySelector('.session-swipe-archive').hidden = !open
+  }
+  const closeOthers = (except) => {
+    for (const row of list.querySelectorAll('.session-swipe.revealed')) if (row !== except) setOpen(row, false)
+  }
+  const settle = (event, cancelled) => {
+    const gesture = tracking
+    if (!gesture || gesture.id !== event.pointerId) return
+    tracking = null
+    if (gesture.axis !== 'horizontal') return
+    const { row, startX, open } = gesture
+    row.classList.remove('dragging')
+    row.style.removeProperty('--swipe-offset')
+    if (!cancelled) {
+      suppressTap = true
+      setOpen(row, swipeRevealed(open, event.clientX - startX))
+    }
+  }
+  list.addEventListener('pointerdown', (event) => {
+    if (!event.isPrimary) {
+      if (tracking) settle({ pointerId: tracking.id }, true)
+      return
+    }
+    suppressTap = false
+    const card = event.target.closest('[data-open-session]')
+    const row = card?.closest('.session-swipe')
+    closeOthers(event.target.closest('.session-swipe'))
+    if (!row || event.pointerType === 'mouse') return
+    // Touch and pen get implicit pointer capture on the original target.
+    tracking = { row, id: event.pointerId, startX: event.clientX, startY: event.clientY, open: row.classList.contains('revealed'), axis: null }
+  })
+  list.addEventListener('pointermove', (event) => {
+    const gesture = tracking
+    if (!gesture || gesture.id !== event.pointerId) return
+    const dx = event.clientX - gesture.startX
+    if (!gesture.axis) {
+      gesture.axis = swipeAxis(dx, event.clientY - gesture.startY)
+      if (gesture.axis === 'horizontal') gesture.row.classList.add('dragging')
+    }
+    if (gesture.axis === 'horizontal') gesture.row.style.setProperty('--swipe-offset', `${-swipeOffset(gesture.open, dx)}px`)
+  })
+  list.addEventListener('pointerup', (event) => settle(event, false))
+  list.addEventListener('pointercancel', (event) => settle(event, true))
+  list.addEventListener('lostpointercapture', (event) => settle(event, true))
+  list.addEventListener('click', (event) => {
+    if (suppressTap && event.detail !== 0) {
+      suppressTap = false
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      return
+    }
+    const toggle = event.target.closest('.session-swipe-toggle')
+    const action = event.target.closest('[data-archive-session]')
+    if (toggle) {
+      const row = toggle.closest('.session-swipe')
+      closeOthers(row)
+      setOpen(row, !row.classList.contains('revealed'))
+    } else if (action) {
+      void confirmListArchive(action)
+    }
+  }, { capture: true })
+  list.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return
+    const row = event.target.closest('.session-swipe.revealed')
+    if (!row) return
+    setOpen(row, false)
+    row.querySelector('.session-swipe-toggle').focus()
+  })
+  list.closest('.scroll').addEventListener('pointerdown', (event) => {
+    if (!list.contains(event.target)) closeOthers(null)
+  })
+}
+
+async function confirmListArchive(action) {
+  const sessionId = action.dataset.archiveSession
+  const row = action.closest('.session-swipe')
+  const session = state.sessions.find((item) => item.sessionId === sessionId)
+  const stillAvailable = () => action.isConnected && state.view === 'overview' && state.hostOnline && !sendingSessions.has(sessionId)
+  if (!session?.canArchiveEmpty || !stillAvailable() || archiveRequests.has(sessionId)) return
+  const hadFocus = row.contains(document.activeElement)
+  archiveRequests.add(sessionId)
+  action.disabled = true
+  try {
+    const cachedDraft = await cacheGet('drafts', sessionId)
+    if ((pendingDraftWrites.get(sessionId) ?? cachedDraft)?.text) {
+      setOverviewNotice('这条会话有未发送的草稿，请先打开并清空草稿。')
+      return
+    }
+    if (!stillAvailable()) return
+    if (!window.confirm(`归档「${session.title}」？它将从手机和电脑的活跃列表移除，但不会删除记录。`)) return
+    if (!stillAvailable() || pendingDraftWrites.get(sessionId)?.text) return
+    action.textContent = '归档中…'
+    setOverviewNotice('正在归档空白会话…')
+    const result = await sendRpc('rpc/session-archive-empty', { sessionId })
+    if (result?.archived !== true) throw new Error('电脑端没有确认归档')
+    const restoreFocus = hadFocus && (row.contains(document.activeElement) || document.activeElement === document.body)
+    const adjacent = row.nextElementSibling || row.previousElementSibling
+    const nextId = adjacent?.querySelector('[data-open-session]')?.dataset.openSession || adjacent?.dataset.openSession
+    overviewRequest++
+    state.sessions = state.sessions.filter((item) => item.sessionId !== sessionId)
+    state.overviewHash = ''
+    void cacheDelete('sessions', sessionId)
+    void cachePut('meta', { key: 'overview', hash: '', sessions: state.sessions, workspaces: state.workspaces, safeMode: state.safeMode })
+    if (state.view === 'overview') {
+      refreshOverviewList?.()
+      if (restoreFocus) {
+        const next = [...document.querySelectorAll('[data-open-session]')].find((card) => card.dataset.openSession === nextId)
+        const focusTarget = next || document.getElementById('overview-search')
+        focusTarget?.focus({ preventScroll: true })
+      }
+    }
+    setOverviewNotice('空白会话已归档')
+  } catch (err) {
+    setOverviewNotice(err.unconfirmed ? '归档结果未确认，请刷新列表核对。' : err.message || '归档失败')
+  } finally {
+    archiveRequests.delete(sessionId)
+    action.disabled = false
+    action.textContent = '归档'
+    if (hadFocus && action.isConnected && !action.hidden && document.activeElement === document.body) {
+      action.focus({ preventScroll: true })
+    }
+    if (state.view === 'overview' && !action.isConnected) {
+      for (const button of document.querySelectorAll('[data-archive-session]')) {
+        if (button.dataset.archiveSession === sessionId) button.disabled = false
+      }
+    }
+    if (state.activeSessionId === sessionId) updateSessionTopbarAndSendBtn()
+  }
+}
+
+function setOverviewNotice(message) {
+  state.overviewNotice = message
+  const status = document.getElementById('overview-status')
+  if (status) status.textContent = message
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,30 +2078,9 @@ function mountSessionScreen() {
           <div id="composer-status" class="composer-status" role="status"></div>
           <div id="img-preview-row" class="img-preview-row" style="display:none"></div>
           <textarea id="prompt-input" rows="1" placeholder="输入指令或追问..."></textarea>
+          <input id="img-file" type="file" accept="image/*" hidden />
           <div class="composer-toolbar">
-            <div class="composer-tools-left">
-              <label class="composer-icon-btn" title="选择相册/拍照">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-                  <path d="M12 5v14M5 12h14"/>
-                </svg>
-                <input id="img-file" type="file" accept="image/*" style="display:none" />
-              </label>
-              <button id="btn-paste-img" type="button" class="composer-icon-btn" title="粘贴剪贴板截图">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="8" y="2" width="8" height="4" rx="1"/>
-                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
-                </svg>
-              </button>
-              <button id="btn-model" type="button" class="composer-model-btn" title="切换模型">
-                <span id="composer-model-label" class="model-label">模型</span>
-              </button>
-              <button id="btn-effort" type="button" class="composer-effort-btn" title="切换推理强度 (Effort)" style="display:none">
-                <span id="composer-effort-label" class="effort-label"></span>
-              </button>
-              <button id="btn-preset" type="button" class="composer-preset-btn" title="切换 Agent 预设" style="display:none">
-                <span id="composer-preset-label" class="preset-label"></span>
-              </button>
-            </div>
+            <button id="btn-composer-tools" type="button" class="send-btn composer-tools-btn" aria-haspopup="dialog" aria-controls="composer-tools-dialog">工具 <span aria-hidden="true">⌄</span></button>
             <div class="composer-tools-right">
               <button id="btn-steer" type="button" class="send-btn steer" title="在当前任务的后续步骤使用这条消息" hidden disabled>立即纠偏</button>
               <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送" disabled></button>
@@ -1937,26 +2090,30 @@ function mountSessionScreen() {
       </div>
 
       <div id="sheet-root"></div>
+      <dialog id="composer-tools-dialog" class="composer-tools-dialog" aria-labelledby="composer-tools-title">
+        <div class="composer-tools-head">
+          <h2 id="composer-tools-title">消息工具</h2>
+          <form method="dialog"><button class="icon-btn" type="submit" autofocus>关闭</button></form>
+        </div>
+        <div class="composer-tools-list">
+          <button id="btn-pick-img" class="composer-option" type="button">选择图片 / 拍照</button>
+          <button id="btn-paste-img" class="composer-option" type="button">粘贴剪贴板图片</button>
+          <button id="btn-model" class="composer-option" type="button"><span>模型</span><span id="composer-model-label" class="composer-option-value"></span></button>
+          <button id="btn-effort" class="composer-option" type="button" hidden><span>推理强度</span><span id="composer-effort-label" class="composer-option-value"></span></button>
+          <button id="btn-preset" class="composer-option" type="button" hidden><span>Agent 预设</span><span id="composer-preset-label" class="composer-option-value"></span></button>
+        </div>
+      </dialog>
     </div>
   `
 
-  const goBackToOverview = () => {
-    document.getElementById('prompt-input')?.blur()
-    sessionViewGeneration++
-    state.view = 'overview'
-    state.activeSessionId = null
-    state.sheet = null
-    renderOverviewView()
-    refreshOverview()
-  }
-  document.getElementById('btn-back').addEventListener('click', goBackToOverview)
+  document.getElementById('btn-back').addEventListener('click', returnToOverview)
 
   // iOS left-edge swipe right to return to workspace/session list
   const screenEl = root.querySelector('.screen')
   let swipeStartX = -1
   let swipeStartY = 0
   screenEl?.addEventListener('touchstart', (e) => {
-    if (state.sheet || e.touches.length !== 1) return
+    if (state.sheet || e.target.closest('#composer-tools-dialog') || e.touches.length !== 1) return
     const t = e.touches[0]
     if (t.clientX <= 44) { swipeStartX = t.clientX; swipeStartY = t.clientY }
     else swipeStartX = -1
@@ -1967,7 +2124,7 @@ function mountSessionScreen() {
     const dx = t.clientX - swipeStartX
     const dy = Math.abs(t.clientY - swipeStartY)
     swipeStartX = -1
-    if (dx > 72 && dy < 70) goBackToOverview()
+    if (dx > 72 && dy < 70) returnToOverview()
   }, { passive: true })
 
   // Tap chat area to dismiss keyboard cleanly
@@ -1979,7 +2136,15 @@ function mountSessionScreen() {
     updateLatestButton()
     scheduleReadAcknowledgement()
   }, { passive: true })
-  document.getElementById('btn-latest').addEventListener('click', () => scrollChatBottom(true))
+  const latestBtn = document.getElementById('btn-latest')
+  const preserveInputFocus = (event) => {
+    if (event.button === 0 && document.activeElement?.id === 'prompt-input') event.preventDefault()
+  }
+  // Keep the existing focus before the tap can dismiss the keyboard. Click
+  // still handles activation, including keyboard and assistive technology.
+  latestBtn.addEventListener('pointerdown', preserveInputFocus)
+  latestBtn.addEventListener('mousedown', preserveInputFocus)
+  latestBtn.addEventListener('click', () => scrollChatBottom(true))
   document.getElementById('session-queue-list').addEventListener('click', (event) => {
     const button = event.target.closest('[data-unqueue]')
     if (button) void withdrawQueuedItem(button.dataset.unqueue, button)
@@ -1988,9 +2153,29 @@ function mountSessionScreen() {
     try { await sendRpc('rpc/session-cancel', { sessionId: state.activeSessionId }) } catch {}
   })
   document.getElementById('btn-diff').addEventListener('click', () => openDiffSheet())
-  document.getElementById('btn-model').addEventListener('click', () => openModelSheet())
-  document.getElementById('btn-effort').addEventListener('click', () => openEffortSheet())
-  document.getElementById('btn-preset').addEventListener('click', () => openPresetSheet())
+  const toolsDialog = document.getElementById('composer-tools-dialog')
+  const fileInput = document.getElementById('img-file')
+  const toolsButton = document.getElementById('btn-composer-tools')
+  toolsButton.addEventListener('click', () => {
+    document.getElementById('prompt-input')?.blur()
+    toolsDialog.showModal()
+  })
+  toolsDialog.addEventListener('close', () => {
+    toolsButton.focus({ preventScroll: true })
+    scheduleReadAcknowledgement()
+  })
+  const toolActions = {
+    'btn-pick-img': () => fileInput.click(),
+    'btn-model': openModelSheet,
+    'btn-effort': openEffortSheet,
+    'btn-preset': openPresetSheet,
+  }
+  for (const [id, action] of Object.entries(toolActions)) {
+    document.getElementById(id).addEventListener('click', () => {
+      toolsDialog.close()
+      action()
+    })
+  }
 
   const ta = document.getElementById('prompt-input')
   let draftTimer = null
@@ -2005,11 +2190,15 @@ function mountSessionScreen() {
     autoResize()
     clearTimeout(draftTimer)
     const sid = state.activeSessionId
+    if (!sid) return
     const val = ta.value
-    draftTimer = setTimeout(() => {
-      if (!sid) return
-      if (val) cachePut('drafts', { sessionId: sid, text: val, updatedAt: Date.now() })
-      else cacheDelete('drafts', sid)
+    const pending = { text: val }
+    pendingDraftWrites.set(sid, pending)
+    draftTimer = setTimeout(async () => {
+      if (pendingDraftWrites.get(sid) !== pending) return
+      if (val) await cachePut('drafts', { sessionId: sid, text: val, updatedAt: Date.now() })
+      else await cacheDelete('drafts', sid)
+      if (pendingDraftWrites.get(sid) === pending) pendingDraftWrites.delete(sid)
     }, 250)
   })
   ta.addEventListener('focus', () => {
@@ -2042,8 +2231,10 @@ function mountSessionScreen() {
     }
   })
 
-  // Dedicated 1-tap Clipboard Image button (works with iOS "Copy and Delete" screenshots!)
+  // Start clipboard access during the original tap so iOS preserves user activation.
   document.getElementById('btn-paste-img').addEventListener('click', async () => {
+    toolsDialog.close()
+    const generation = sessionViewGeneration
     if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
       alert('当前浏览器不支持一键读取剪贴板图片，请在输入框长按选择「粘贴」。')
       return
@@ -2056,35 +2247,40 @@ function mountSessionScreen() {
         if (imgType) {
           const blob = await ci.getType(imgType)
           const compressed = await compressImageBlob(blob, 'screenshot.jpg')
+          if (generation !== sessionViewGeneration) return
           state.pendingImages.push(compressed)
           found = true
           break
         }
       }
+      if (generation !== sessionViewGeneration) return
       if (found) updateImagePreviewRow()
       else alert('剪贴板里没有检测到图片（先截屏点「拷贝并删除」后再点此按钮）')
     } catch (err) {
-      alert('读取剪贴板被拒或无图片，也可直接在输入框长按「粘贴」')
+      if (generation === sessionViewGeneration) alert('读取剪贴板被拒或无图片，也可直接在输入框长按「粘贴」')
     }
   })
 
-  document.getElementById('img-file').addEventListener('change', async (e) => {
+  fileInput.addEventListener('change', async (e) => {
+    if (!fileInput.isConnected) return
+    const generation = sessionViewGeneration
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
     try {
       const compressed = await compressImageBlob(file, file.name || 'photo.jpg')
+      if (generation !== sessionViewGeneration) return
       state.pendingImages.push(compressed)
       updateImagePreviewRow()
     } catch (err) {
-      alert(err?.message || '图片处理失败')
+      if (generation === sessionViewGeneration) alert(err?.message || '图片处理失败')
     }
   })
 
   let isSending = false
   let unconfirmed = null
   const submit = async (mode) => {
-    if (isSending || !state.activeSessionReady || !state.hostOnline || (mode === 'steer' && !state.activeSessionRunning)) return
+    if (isSending || archiveRequests.has(state.activeSessionId) || sendingSessions.has(state.activeSessionId) || !state.activeSessionReady || !state.hostOnline || (mode === 'steer' && !state.activeSessionRunning)) return
     const sessionId = state.activeSessionId
     const generation = sessionViewGeneration
     const wasRunning = state.activeSessionRunning
@@ -2099,6 +2295,7 @@ function mountSessionScreen() {
       ? unconfirmed.id : `mobile-${globalThis.crypto.randomUUID()}`
     const submitBtn = document.getElementById('btn-submit')
     isSending = true
+    sendingSessions.add(sessionId)
     submitBtn.dataset.sending = 'true'
     updateSessionTopbarAndSendBtn()
     setComposerStatus('正在提交…')
@@ -2116,6 +2313,7 @@ function mountSessionScreen() {
       unconfirmed = null
       if (draftRevision === revision && ta.value === original) {
         clearTimeout(draftTimer)
+        pendingDraftWrites.delete(sessionId)
         ta.value = ''
         autoResize()
         cacheDelete('drafts', sessionId)
@@ -2123,7 +2321,7 @@ function mountSessionScreen() {
       state.pendingImages = state.pendingImages.filter((image) => !sentImages.includes(image))
       updateImagePreviewRow()
       const queued = result?.queued || state.activeQueue.some((item) => item.requestId === requestId)
-      setComposerStatus(mode === 'steer' ? '纠偏已提交' : queued ? '已排队' : wasRunning && result?.queued === undefined ? '已提交到电脑端' : '已发送')
+      setComposerStatus(mode === 'steer' ? '纠偏已提交' : queued ? '已排队' : wasRunning && result?.queued === undefined ? '已提交到电脑端' : '已发送', { transient: true })
       if (wasRunning && mode === 'queue') void refreshSessionQueue(sessionId, generation)
     } catch (err) {
       if (state.activeSessionId !== sessionId || generation !== sessionViewGeneration) return
@@ -2132,8 +2330,9 @@ function mountSessionScreen() {
       if (err.unconfirmed && state.hostOnline) void refreshSessionQueue(sessionId, generation)
     } finally {
       isSending = false
+      sendingSessions.delete(sessionId)
       delete submitBtn.dataset.sending
-      if (generation === sessionViewGeneration) updateSessionTopbarAndSendBtn()
+      if (state.activeSessionId === sessionId) updateSessionTopbarAndSendBtn()
     }
   }
   document.getElementById('btn-submit').addEventListener('click', () => void submit('queue'))
@@ -2166,27 +2365,17 @@ function updateSessionTopbarAndSendBtn() {
     modelLabel.textContent = modelInfo.modelLabel
   }
   if (effortBtn && effortLabel) {
-    if (modelInfo.efforts.length > 0) {
-      effortBtn.style.display = ''
-      effortLabel.textContent = modelInfo.effortLabel || '默认'
-    } else {
-      effortBtn.style.display = 'none'
-    }
+    effortBtn.hidden = modelInfo.efforts.length === 0
+    effortLabel.textContent = modelInfo.effortLabel || '默认'
   }
   if (presetBtn && presetLabel) {
     const presetInfo = resolveActivePresetInfo()
-    if (presetInfo.presets.length > 0 || state.activePreset) {
-      presetBtn.style.display = ''
-      presetBtn.classList.toggle('locked', presetInfo.locked)
-      presetBtn.title = presetInfo.locked ? `Agent 预设：${presetInfo.label}（已锁定）` : `切换 Agent 预设：${presetInfo.label}`
-      presetLabel.textContent = presetInfo.locked ? `🔒 ${presetInfo.label}` : presetInfo.label
-    } else {
-      presetBtn.style.display = 'none'
-    }
+    presetBtn.hidden = presetInfo.presets.length === 0 && !state.activePreset
+    presetLabel.textContent = presetInfo.locked ? `${presetInfo.label}（已锁定）` : presetInfo.label
   }
   if (submitBtn) {
-    const hasContent = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
-    const disabled = !hasContent || !state.hostOnline || !state.activeSessionReady || submitBtn.dataset.sending === 'true'
+    const canSend = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
+    const disabled = !canSend || !state.hostOnline || !state.activeSessionReady || sendingSessions.has(state.activeSessionId) || archiveRequests.has(state.activeSessionId)
     submitBtn.disabled = disabled
     if (steerBtn) {
       steerBtn.hidden = !state.activeSessionRunning
@@ -2209,9 +2398,13 @@ function updateSessionTopbarAndSendBtn() {
   }
 }
 
-function setComposerStatus(message) {
+let composerStatusTimer
+function setComposerStatus(message, { transient = false } = {}) {
+  clearTimeout(composerStatusTimer)
   const status = document.getElementById('composer-status')
-  if (status) status.textContent = message
+  if (!status) return
+  status.textContent = message
+  if (transient) composerStatusTimer = setTimeout(() => { status.textContent = '' }, 3200)
 }
 
 function updateSessionQueue() {
@@ -2249,7 +2442,7 @@ async function withdrawQueuedItem(itemId, button) {
     if (generation !== sessionViewGeneration) return
     state.activeQueue = state.activeQueue.filter((item) => item.id !== itemId)
     updateSessionQueue()
-    setComposerStatus(result.removed ? '已撤回' : '消息已不在队列，无法撤回')
+    setComposerStatus(result.removed ? '已撤回' : '消息已不在队列，无法撤回', { transient: result.removed === true })
   } catch (err) {
     if (generation !== sessionViewGeneration) return
     setComposerStatus(err.unconfirmed ? '撤回结果未确认，正在同步队列' : err.message || '撤回失败')
