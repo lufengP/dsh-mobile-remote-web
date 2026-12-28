@@ -248,6 +248,8 @@ html, body {
 .icon-btn:active { opacity: 0.75; transform: scale(0.97); }
 .icon-btn.danger { color: var(--red); border-color: rgba(248, 113, 113, 0.35); background: var(--red-soft); }
 .icon-btn.active { color: var(--green); border-color: rgba(52, 211, 153, 0.4); }
+.session-menu-btn { width: 44px; min-height: 44px; padding: 0; }
+.session-menu-btn svg { width: 19px; height: 19px; }
 #overview-status:not(:empty) { margin-bottom: 8px; }
 
 .pill {
@@ -794,17 +796,74 @@ html, body {
 .composer-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding-top: 2px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
-.composer-tools-right {
+.composer-options, .composer-send-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
 }
-.composer-tools-dialog {
+.composer-options {
+  flex: 1 1 146px;
+  min-width: 0;
+}
+.composer-send-actions {
+  flex: none;
+  margin-left: auto;
+}
+.composer-choice {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.composer-choice.effort { flex: none; max-width: 40%; }
+.composer-choice > :first-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-chevron {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  align-self: center;
+  display: grid;
+  place-items: center;
+}
+.composer-chevron::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+.composer-send-hint {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: -4px;
+  color: var(--text-2);
+  font-size: 11px;
+}
+.composer-send-hint span { display: inline-flex; align-items: center; gap: 3px; }
+.composer-send-hint svg { width: 12px; height: 12px; }
+.composer-choice[hidden], .composer-send-hint[hidden] { display: none; }
+
+.session-dialog {
   width: min(360px, calc(100% - 32px));
   max-height: min(85vh, 420px);
   padding: 14px;
@@ -814,12 +873,12 @@ html, body {
   color: var(--text);
   overflow: auto;
 }
-.composer-tools-dialog::backdrop { background: rgb(0 0 0 / 50%); }
-.composer-tools-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
-.composer-tools-head h2 { margin: 0; font-size: 16px; }
-.composer-tools-head .icon-btn { min-height: 44px; }
-.composer-tools-list { display: grid; gap: 6px; }
-.composer-option {
+.session-dialog::backdrop { background: rgb(0 0 0 / 50%); }
+.session-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.session-dialog-head h2 { margin: 0; font-size: 16px; }
+.session-dialog-head .icon-btn { min-height: 44px; }
+.session-dialog-list { display: grid; gap: 6px; }
+.session-dialog-option {
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--border);
@@ -835,10 +894,9 @@ html, body {
   text-align: left;
   cursor: pointer;
 }
-.composer-option[hidden] { display: none; }
-.composer-option > :first-child { flex: none; }
-.composer-option-value { min-width: 0; overflow-wrap: anywhere; color: var(--text-2); text-align: right; }
-.composer-option:active { background: var(--accent-soft); }
+.session-dialog-option > :first-child { flex: none; }
+.session-dialog-value { min-width: 0; overflow-wrap: anywhere; color: var(--text-2); text-align: right; }
+.composer-choice:active, .session-dialog-option:active { background: var(--accent-soft); }
 
 .model-opt-card {
   border: 1px solid var(--border);
@@ -951,17 +1009,9 @@ html, body {
   height: 18px;
   display: block;
 }
-.send-btn.steer,
-.send-btn.queue,
-.send-btn.composer-tools-btn {
-  width: auto;
-  padding: 0 9px;
-  white-space: nowrap;
-}
-.send-btn.steer, .send-btn.composer-tools-btn { border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
-.send-btn.composer-tools-btn { gap: 4px; }
+.send-btn.secondary { border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
 .send-btn[hidden] { display: none; }
-.send-btn:focus-visible, .composer-option:focus-visible, .composer-tools-head .icon-btn:focus-visible,
+.send-btn:focus-visible, .composer-choice:focus-visible, .session-dialog-option:focus-visible, .icon-btn:focus-visible,
 .queue-withdraw:focus-visible, .session-card:focus-visible, .latest-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;

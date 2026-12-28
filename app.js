@@ -7,7 +7,8 @@
  * - Preserves #r=&k= in Safari so iOS "Add to Home Screen" auto-pairs standalone PWA
  */
 
-import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=30'
+import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=31'
+import { composerActions } from './composer-actions.js?v=31'
 
 const STORAGE_KEY = 'dsh_mobile_remote_pairing_v1'
 const HKDF_SALT = new TextEncoder().encode('dsh-mobile-remote-v1')
@@ -1500,7 +1501,7 @@ function scheduleReadAcknowledgement() {
     const throughTurn = reading?.completedTurn
     if (generation !== sessionViewGeneration || state.view !== 'session' || !sessionId || !state.activeSessionReady ||
         !state.hostOnline || document.visibilityState !== 'visible' || !document.hasFocus() || state.sheet ||
-        document.querySelector('.lightbox, #composer-tools-dialog[open]') || !isChatAtTail() ||
+        document.querySelector('.lightbox, [data-session-dialog][open]') || !isChatAtTail() ||
         !(throughTurn > reading?.readTurn) || throughTurn > state.renderedThroughTurn || readAck?.sessionId === sessionId) return
     const ack = { sessionId }
     readAck = ack
@@ -2043,6 +2044,14 @@ function setOverviewNotice(message) {
 // ---------------------------------------------------------------------------
 // Session Screen — Mounted ONCE, updated incrementally so typing is NEVER interrupted!
 // ---------------------------------------------------------------------------
+function composerIcon(path) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${path}</svg>`
+}
+
+const sendIcon = composerIcon('<path d="M12 19V5M5 12l7-7 7 7"/>')
+const queueIcon = composerIcon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>')
+const steerIcon = composerIcon('<path d="m13 2-9 12h7l-1 8 10-12h-7z"/>')
+
 function mountSessionScreen() {
   state.mountedView = 'session'
   const root = document.getElementById('app')
@@ -2057,6 +2066,7 @@ function mountSessionScreen() {
         <div class="topbar-actions">
           <button id="btn-diff" class="icon-btn">Diff</button>
           <button id="btn-stop" class="icon-btn danger" style="display:none">停止</button>
+          <button id="btn-session-menu" type="button" class="icon-btn session-menu-btn" aria-label="会话菜单" title="会话菜单" aria-haspopup="dialog" aria-controls="session-menu-dialog">${composerIcon('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>')}</button>
         </div>
       </div>
 
@@ -2080,27 +2090,40 @@ function mountSessionScreen() {
           <textarea id="prompt-input" rows="1" placeholder="输入指令或追问..."></textarea>
           <input id="img-file" type="file" accept="image/*" hidden />
           <div class="composer-toolbar">
-            <button id="btn-composer-tools" type="button" class="send-btn composer-tools-btn" aria-haspopup="dialog" aria-controls="composer-tools-dialog">工具 <span aria-hidden="true">⌄</span></button>
-            <div class="composer-tools-right">
-              <button id="btn-steer" type="button" class="send-btn steer" title="在当前任务的后续步骤使用这条消息" hidden disabled>立即纠偏</button>
-              <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送" disabled></button>
+            <div class="composer-options">
+              <button id="btn-attach" type="button" class="send-btn secondary" aria-label="添加图片" title="添加图片" aria-haspopup="dialog" aria-controls="attachment-dialog">${composerIcon('<path d="M12 5v14M5 12h14"/>')}</button>
+              <button id="btn-model" type="button" class="composer-choice" aria-haspopup="dialog"><span id="composer-model-label">模型</span><span class="composer-chevron" aria-hidden="true"></span></button>
+              <button id="btn-effort" type="button" class="composer-choice effort" aria-haspopup="dialog" hidden><span id="composer-effort-label"></span><span class="composer-chevron" aria-hidden="true"></span></button>
             </div>
+            <div class="composer-send-actions">
+              <button id="btn-steer" type="button" class="send-btn secondary" aria-label="立即纠偏" title="在当前任务的后续步骤使用这条消息" hidden disabled>${steerIcon}</button>
+              <button id="btn-submit" type="button" class="send-btn" aria-label="发送" disabled>${sendIcon}</button>
+            </div>
+          </div>
+          <div id="composer-send-hint" class="composer-send-hint" aria-hidden="true" hidden>
+            <span>${steerIcon} 立即纠偏</span><span>${queueIcon} 排队发送</span>
           </div>
         </div>
       </div>
 
       <div id="sheet-root"></div>
-      <dialog id="composer-tools-dialog" class="composer-tools-dialog" aria-labelledby="composer-tools-title">
-        <div class="composer-tools-head">
-          <h2 id="composer-tools-title">消息工具</h2>
+      <dialog id="attachment-dialog" class="session-dialog" data-session-dialog aria-labelledby="attachment-title">
+        <div class="session-dialog-head">
+          <h2 id="attachment-title">添加图片</h2>
           <form method="dialog"><button class="icon-btn" type="submit" autofocus>关闭</button></form>
         </div>
-        <div class="composer-tools-list">
-          <button id="btn-pick-img" class="composer-option" type="button">选择图片 / 拍照</button>
-          <button id="btn-paste-img" class="composer-option" type="button">粘贴剪贴板图片</button>
-          <button id="btn-model" class="composer-option" type="button"><span>模型</span><span id="composer-model-label" class="composer-option-value"></span></button>
-          <button id="btn-effort" class="composer-option" type="button" hidden><span>推理强度</span><span id="composer-effort-label" class="composer-option-value"></span></button>
-          <button id="btn-preset" class="composer-option" type="button" hidden><span>Agent 预设</span><span id="composer-preset-label" class="composer-option-value"></span></button>
+        <div class="session-dialog-list">
+          <button id="btn-pick-img" class="session-dialog-option" type="button">选择图片 / 拍照</button>
+          <button id="btn-paste-img" class="session-dialog-option" type="button">粘贴剪贴板图片</button>
+        </div>
+      </dialog>
+      <dialog id="session-menu-dialog" class="session-dialog" data-session-dialog aria-labelledby="session-menu-title">
+        <div class="session-dialog-head">
+          <h2 id="session-menu-title">会话菜单</h2>
+          <form method="dialog"><button class="icon-btn" type="submit" autofocus>关闭</button></form>
+        </div>
+        <div class="session-dialog-list">
+          <button id="btn-preset" class="session-dialog-option" type="button" aria-haspopup="dialog"><span>Agent 预设</span><span id="session-preset-label" class="session-dialog-value"></span></button>
         </div>
       </dialog>
     </div>
@@ -2113,10 +2136,10 @@ function mountSessionScreen() {
   let swipeStartX = -1
   let swipeStartY = 0
   screenEl?.addEventListener('touchstart', (e) => {
-    if (state.sheet || e.target.closest('#composer-tools-dialog') || e.touches.length !== 1) return
+    swipeStartX = -1
+    if (state.sheet || e.target.closest('[data-session-dialog]') || e.touches.length !== 1) return
     const t = e.touches[0]
     if (t.clientX <= 44) { swipeStartX = t.clientX; swipeStartY = t.clientY }
-    else swipeStartX = -1
   }, { passive: true })
   screenEl?.addEventListener('touchend', (e) => {
     if (swipeStartX < 0 || e.changedTouches.length !== 1) return
@@ -2153,31 +2176,36 @@ function mountSessionScreen() {
     try { await sendRpc('rpc/session-cancel', { sessionId: state.activeSessionId }) } catch {}
   })
   document.getElementById('btn-diff').addEventListener('click', () => openDiffSheet())
-  const toolsDialog = document.getElementById('composer-tools-dialog')
-  const fileInput = document.getElementById('img-file')
-  const toolsButton = document.getElementById('btn-composer-tools')
-  toolsButton.addEventListener('click', () => {
-    document.getElementById('prompt-input')?.blur()
-    toolsDialog.showModal()
-  })
-  toolsDialog.addEventListener('close', () => {
-    toolsButton.focus({ preventScroll: true })
-    scheduleReadAcknowledgement()
-  })
-  const toolActions = {
-    'btn-pick-img': () => fileInput.click(),
-    'btn-model': openModelSheet,
-    'btn-effort': openEffortSheet,
-    'btn-preset': openPresetSheet,
-  }
-  for (const [id, action] of Object.entries(toolActions)) {
-    document.getElementById(id).addEventListener('click', () => {
-      toolsDialog.close()
-      action()
+  const ta = document.getElementById('prompt-input')
+  const openDialogFrom = (button, dialog) => {
+    button.addEventListener('click', () => {
+      ta.blur()
+      dialog.showModal()
+    })
+    dialog.addEventListener('close', () => {
+      if (button.isConnected && !state.sheet && !document.querySelector('[data-session-dialog][open]')) {
+        button.focus({ preventScroll: true })
+      }
+      scheduleReadAcknowledgement()
     })
   }
+  const attachmentDialog = document.getElementById('attachment-dialog')
+  const fileInput = document.getElementById('img-file')
+  openDialogFrom(document.getElementById('btn-attach'), attachmentDialog)
+  document.getElementById('btn-pick-img').addEventListener('click', () => {
+    attachmentDialog.close()
+    fileInput.click()
+  })
+  const menuButton = document.getElementById('btn-session-menu')
+  const menuDialog = document.getElementById('session-menu-dialog')
+  openDialogFrom(menuButton, menuDialog)
+  document.getElementById('btn-preset').addEventListener('click', () => {
+    menuDialog.close()
+    void openPresetSheet(menuButton)
+  })
+  document.getElementById('btn-model').addEventListener('click', (event) => void openModelSheet(event.currentTarget))
+  document.getElementById('btn-effort').addEventListener('click', (event) => void openEffortSheet(event.currentTarget))
 
-  const ta = document.getElementById('prompt-input')
   let draftTimer = null
   let draftRevision = 0
   const autoResize = () => {
@@ -2233,7 +2261,7 @@ function mountSessionScreen() {
 
   // Start clipboard access during the original tap so iOS preserves user activation.
   document.getElementById('btn-paste-img').addEventListener('click', async () => {
-    toolsDialog.close()
+    attachmentDialog.close()
     const generation = sessionViewGeneration
     if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
       alert('当前浏览器不支持一键读取剪贴板图片，请在输入框长按选择「粘贴」。')
@@ -2351,46 +2379,51 @@ function updateSessionTopbarAndSendBtn() {
   const stopBtn = document.getElementById('btn-stop')
   const submitBtn = document.getElementById('btn-submit')
   const steerBtn = document.getElementById('btn-steer')
+  const sendHint = document.getElementById('composer-send-hint')
+  const modelBtn = document.getElementById('btn-model')
   const modelLabel = document.getElementById('composer-model-label')
   const effortBtn = document.getElementById('btn-effort')
   const effortLabel = document.getElementById('composer-effort-label')
-  const presetBtn = document.getElementById('btn-preset')
-  const presetLabel = document.getElementById('composer-preset-label')
+  const presetLabel = document.getElementById('session-preset-label')
   const ta = document.getElementById('prompt-input')
   if (dot) dot.className = `dot ${state.activeSessionRunning ? 'ok pulse' : state.hostOnline ? 'ok' : 'err'}`
   if (title) title.textContent = state.activeSessionTitle
   if (stopBtn) stopBtn.style.display = state.activeSessionRunning ? '' : 'none'
   const modelInfo = resolveActiveModelInfo()
-  if (modelLabel) {
+  if (modelBtn && modelLabel) {
     modelLabel.textContent = modelInfo.modelLabel
+    modelBtn.title = modelInfo.modelId ? `模型：${modelInfo.modelLabel}` : '选择模型'
+    modelBtn.setAttribute('aria-label', modelBtn.title)
   }
   if (effortBtn && effortLabel) {
     effortBtn.hidden = modelInfo.efforts.length === 0
     effortLabel.textContent = modelInfo.effortLabel || '默认'
+    effortBtn.title = `推理强度：${effortLabel.textContent}`
+    effortBtn.setAttribute('aria-label', effortBtn.title)
   }
-  if (presetBtn && presetLabel) {
+  if (presetLabel) {
     const presetInfo = resolveActivePresetInfo()
-    presetBtn.hidden = presetInfo.presets.length === 0 && !state.activePreset
     presetLabel.textContent = presetInfo.locked ? `${presetInfo.label}（已锁定）` : presetInfo.label
   }
   if (submitBtn) {
-    const canSend = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
-    const disabled = !canSend || !state.hostOnline || !state.activeSessionReady || sendingSessions.has(state.activeSessionId) || archiveRequests.has(state.activeSessionId)
+    const { primary, showSteer, disabled } = composerActions({
+      running: state.activeSessionRunning,
+      hasContent: Boolean(ta?.value?.trim()) || state.pendingImages.length > 0,
+      online: state.hostOnline,
+      ready: state.activeSessionReady,
+      blocked: sendingSessions.has(state.activeSessionId) || archiveRequests.has(state.activeSessionId),
+    })
     submitBtn.disabled = disabled
     if (steerBtn) {
-      steerBtn.hidden = !state.activeSessionRunning
+      steerBtn.hidden = !showSteer
       steerBtn.disabled = disabled
     }
-    if (state.activeSessionRunning) {
-      submitBtn.textContent = '排队发送'
-      submitBtn.setAttribute('aria-label', '排队发送')
-      submitBtn.title = '当前任务结束后发送'
-      submitBtn.className = 'send-btn queue'
-    } else {
-      submitBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>'
-      submitBtn.setAttribute('aria-label', '发送')
-      submitBtn.title = '发送'
-      submitBtn.className = 'send-btn'
+    if (sendHint) sendHint.hidden = !showSteer
+    if (submitBtn.dataset.icon !== primary.icon) {
+      submitBtn.dataset.icon = primary.icon
+      submitBtn.innerHTML = primary.icon === 'queue' ? queueIcon : sendIcon
+      submitBtn.setAttribute('aria-label', primary.label)
+      submitBtn.title = primary.title
     }
   }
   if (ta) {
@@ -2779,48 +2812,52 @@ async function openDiffSheet(seq) {
   }
 }
 
-async function openModelSheet() {
-  state.sheet = state.modelCatalog
-    ? { kind: 'models', loading: false, data: state.modelCatalog }
-    : { kind: 'models', loading: true, data: null }
+async function openModelSheet(opener) {
+  document.getElementById('prompt-input')?.blur()
+  const sheet = { kind: 'models', loading: !state.modelCatalog, data: state.modelCatalog, opener }
+  state.sheet = sheet
   updateSheetRoot()
   try {
     const data = await sendRpc('rpc/models')
     state.modelCatalog = data
     modelCatalogFresh = true
     cachePut('meta', { key: 'modelCatalog', data, updatedAt: Date.now() })
-    state.sheet = { kind: 'models', loading: false, data }
-    updateSheetRoot()
+    if (state.sheet === sheet) {
+      Object.assign(sheet, { loading: false, data })
+      updateSheetRoot()
+    }
     updateSessionTopbarAndSendBtn()
   } catch (err) {
-    if (!state.modelCatalog) {
-      state.sheet = { kind: 'models', loading: false, error: err?.message || '读取模型列表失败' }
+    if (state.sheet === sheet && sheet.loading) {
+      Object.assign(sheet, { loading: false, data: state.modelCatalog, error: state.modelCatalog ? '' : err?.message || '读取模型列表失败' })
       updateSheetRoot()
     }
   }
 }
 
-async function openEffortSheet() {
-  if (!state.modelCatalog) {
-    state.sheet = { kind: 'effort', loading: true }
-    updateSheetRoot()
+async function openEffortSheet(opener) {
+  document.getElementById('prompt-input')?.blur()
+  const sheet = { kind: 'effort', loading: !state.modelCatalog, opener }
+  state.sheet = sheet
+  updateSheetRoot()
+  if (sheet.loading) {
     try {
       state.modelCatalog = await sendRpc('rpc/models')
       modelCatalogFresh = true
       cachePut('meta', { key: 'modelCatalog', data: state.modelCatalog, updatedAt: Date.now() })
     } catch (err) {
-      state.sheet = { kind: 'effort', loading: false, error: err?.message || '读取推理强度列表失败' }
-      updateSheetRoot()
-      return
+      sheet.error = err?.message || '读取推理强度列表失败'
     }
+    sheet.loading = false
+    if (state.sheet === sheet) updateSheetRoot()
   } else if (!modelCatalogFresh && state.hostOnline) {
     ensureModelCatalog()
   }
-  state.sheet = { kind: 'effort', loading: false }
-  updateSheetRoot()
 }
 
 async function selectModelAndEffort(provider, model, reasoningEffort) {
+  const sheet = state.sheet
+  const generation = sessionViewGeneration
   const payload = {
     sessionId: state.activeSessionId,
     provider,
@@ -2828,19 +2865,20 @@ async function selectModelAndEffort(provider, model, reasoningEffort) {
   }
   if (reasoningEffort) payload.reasoningEffort = reasoningEffort
   const res = await sendRpc('rpc/session-select-model', payload)
+  if (generation !== sessionViewGeneration) return
   state.activeModel = normalizeModelRef(res?.selected) || {
     provider,
     model,
     reasoningEffort: reasoningEffort || '',
   }
   persistActiveSessionCache()
-  state.sheet = null
-  updateSheetRoot()
   updateSessionTopbarAndSendBtn()
+  if (state.sheet === sheet) closeSessionSheet()
 }
 
-async function openPresetSheet() {
-  state.sheet = { kind: 'presets', loading: state.presets.length === 0 }
+async function openPresetSheet(opener) {
+  const sheet = { kind: 'presets', loading: state.hostOnline && state.presets.length === 0, opener }
+  state.sheet = sheet
   updateSheetRoot()
   if (state.hostOnline) {
     try {
@@ -2849,18 +2887,12 @@ async function openPresetSheet() {
       state.presets = list
       presetsFresh = true
       cachePut('meta', { key: 'presets', data: list, updatedAt: Date.now() })
-      state.sheet = { kind: 'presets', loading: false }
-      updateSheetRoot()
       updateSessionTopbarAndSendBtn()
     } catch (err) {
-      if (state.presets.length === 0) {
-        state.sheet = { kind: 'presets', loading: false, error: err?.message || '读取预设列表失败' }
-        updateSheetRoot()
-      }
+      if (state.presets.length === 0) sheet.error = err?.message || '读取预设列表失败'
     }
-  } else if (state.sheet?.loading) {
-    state.sheet = { kind: 'presets', loading: false }
-    updateSheetRoot()
+    sheet.loading = false
+    if (state.sheet === sheet) updateSheetRoot()
   }
 }
 
@@ -2870,21 +2902,40 @@ async function selectPreset(agentPreset) {
     alert('当前会话已开始对话，预设已锁定无法切换')
     return
   }
+  const sheet = state.sheet
+  const generation = sessionViewGeneration
   const res = await sendRpc('rpc/session-select-preset', {
     sessionId: state.activeSessionId,
     agentPreset,
   })
+  if (generation !== sessionViewGeneration) return
   state.activePreset = res?.agentPreset || agentPreset
   state.activePresetLocked = Boolean(res?.locked)
   persistActiveSessionCache()
+  updateSessionTopbarAndSendBtn()
+  if (state.sheet === sheet) closeSessionSheet()
+}
+
+function closeSessionSheet() {
+  const { opener } = state.sheet || {}
   state.sheet = null
   updateSheetRoot()
-  updateSessionTopbarAndSendBtn()
+  if (opener?.isConnected) {
+    const target = opener.hidden ? document.getElementById('btn-model') : opener
+    target?.focus({ preventScroll: true })
+  }
+  scheduleReadAcknowledgement()
 }
 
 function updateSheetRoot() {
   const root = document.getElementById('sheet-root')
   if (!root) return
+  // Settings sheets are modal: don't let keyboard focus reach the composer
+  // (including its send actions) or the top bar behind their backdrop.
+  const modal = Boolean(state.sheet?.opener)
+  for (const el of root.parentElement.children) {
+    if (el !== root && !el.matches('[data-session-dialog]')) el.inert = modal
+  }
   if (!state.sheet) {
     root.innerHTML = ''
     return
@@ -3000,26 +3051,40 @@ function updateSheetRoot() {
     }
   }
 
+  const { opener } = state.sheet
+  const moveFocus = opener && (!root.firstElementChild || root.contains(document.activeElement) || document.activeElement === opener)
   root.innerHTML = `
     <div id="sheet-backdrop" class="sheet-backdrop">
-      <div class="sheet">
+      <div class="sheet" role="dialog" ${modal ? 'aria-modal="true"' : ''} aria-labelledby="sheet-title">
         <div class="sheet-head">
-          <strong>${title}</strong>
-          <button id="sheet-close" class="icon-btn">×</button>
+          <strong id="sheet-title">${title}</strong>
+          <button id="sheet-close" type="button" class="icon-btn" aria-label="关闭">×</button>
         </div>
         <div class="sheet-body">${body}</div>
       </div>
     </div>
   `
 
-  const closeSheet = () => {
-    state.sheet = null
-    updateSheetRoot()
-    scheduleReadAcknowledgement()
-  }
-  document.getElementById('sheet-close')?.addEventListener('click', closeSheet)
-  document.getElementById('sheet-backdrop')?.addEventListener('click', (e) => {
-    if (e.target.id === 'sheet-backdrop') closeSheet()
+  const closeButton = document.getElementById('sheet-close')
+  closeButton.addEventListener('click', closeSessionSheet)
+  if (moveFocus) closeButton.focus({ preventScroll: true })
+  const backdrop = document.getElementById('sheet-backdrop')
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeSessionSheet()
+  })
+  backdrop.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeSessionSheet()
+    } else if (modal && e.key === 'Tab') {
+      const buttons = backdrop.querySelectorAll('button:not(:disabled)')
+      const last = buttons[buttons.length - 1]
+      if (e.shiftKey ? document.activeElement === closeButton : document.activeElement === last) {
+        e.preventDefault()
+        const target = e.shiftKey ? last : closeButton
+        target.focus({ preventScroll: true })
+      }
+    }
   })
   document.getElementById('diff-back')?.addEventListener('click', () => {
     if (state.sheet) { state.sheet.fileDiff = null; updateSheetRoot() }
