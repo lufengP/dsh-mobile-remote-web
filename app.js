@@ -7,8 +7,8 @@
  * - Preserves #r=&k= in Safari so iOS "Add to Home Screen" auto-pairs standalone PWA
  */
 
-import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=31'
-import { composerActions } from './composer-actions.js?v=31'
+import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=32'
+import { composerActions } from './composer-actions.js?v=32'
 
 const STORAGE_KEY = 'dsh_mobile_remote_pairing_v1'
 const HKDF_SALT = new TextEncoder().encode('dsh-mobile-remote-v1')
@@ -1501,7 +1501,7 @@ function scheduleReadAcknowledgement() {
     const throughTurn = reading?.completedTurn
     if (generation !== sessionViewGeneration || state.view !== 'session' || !sessionId || !state.activeSessionReady ||
         !state.hostOnline || document.visibilityState !== 'visible' || !document.hasFocus() || state.sheet ||
-        document.querySelector('.lightbox, [data-session-dialog][open]') || !isChatAtTail() ||
+        document.querySelector('.lightbox') || !isChatAtTail() ||
         !(throughTurn > reading?.readTurn) || throughTurn > state.renderedThroughTurn || readAck?.sessionId === sessionId) return
     const ack = { sessionId }
     readAck = ack
@@ -2060,13 +2060,15 @@ function mountSessionScreen() {
       <div class="topbar">
         <div class="topbar-left">
           <button id="btn-back" class="icon-btn">‹</button>
-          <span id="session-dot" class="dot ok"></span>
-          <span id="session-title" class="topbar-title">${esc(state.activeSessionTitle)}</span>
+          <div class="session-heading">
+            <span id="session-dot" class="dot ok"></span>
+            <span id="session-title" class="topbar-title">${esc(state.activeSessionTitle)}</span>
+            <button id="btn-preset" type="button" class="session-mode" disabled><span id="session-preset-label">模式：默认</span><span id="session-preset-lock" hidden>已锁定</span></button>
+          </div>
         </div>
         <div class="topbar-actions">
           <button id="btn-diff" class="icon-btn">Diff</button>
           <button id="btn-stop" class="icon-btn danger" style="display:none">停止</button>
-          <button id="btn-session-menu" type="button" class="icon-btn session-menu-btn" aria-label="会话菜单" title="会话菜单" aria-haspopup="dialog" aria-controls="session-menu-dialog">${composerIcon('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>')}</button>
         </div>
       </div>
 
@@ -2091,9 +2093,9 @@ function mountSessionScreen() {
           <input id="img-file" type="file" accept="image/*" hidden />
           <div class="composer-toolbar">
             <div class="composer-options">
-              <button id="btn-attach" type="button" class="send-btn secondary" aria-label="添加图片" title="添加图片" aria-haspopup="dialog" aria-controls="attachment-dialog">${composerIcon('<path d="M12 5v14M5 12h14"/>')}</button>
-              <button id="btn-model" type="button" class="composer-choice" aria-haspopup="dialog"><span id="composer-model-label">模型</span><span class="composer-chevron" aria-hidden="true"></span></button>
-              <button id="btn-effort" type="button" class="composer-choice effort" aria-haspopup="dialog" hidden><span id="composer-effort-label"></span><span class="composer-chevron" aria-hidden="true"></span></button>
+              <button id="btn-attach" type="button" class="send-btn secondary" aria-label="添加图片" title="添加图片" aria-expanded="false" aria-controls="composer-attachments">${composerIcon('<path d="M12 5v14M5 12h14"/>')}</button>
+              <button id="btn-model" type="button" class="composer-choice" aria-haspopup="dialog"><span id="composer-model-label">模型</span></button>
+              <button id="btn-effort" type="button" class="composer-choice effort" aria-haspopup="dialog" hidden><span id="composer-effort-label"></span></button>
             </div>
             <div class="composer-send-actions">
               <button id="btn-steer" type="button" class="send-btn secondary" aria-label="立即纠偏" title="在当前任务的后续步骤使用这条消息" hidden disabled>${steerIcon}</button>
@@ -2103,29 +2105,14 @@ function mountSessionScreen() {
           <div id="composer-send-hint" class="composer-send-hint" aria-hidden="true" hidden>
             <span>${steerIcon} 立即纠偏</span><span>${queueIcon} 排队发送</span>
           </div>
+          <div id="composer-attachments" class="composer-attachments" role="group" aria-label="图片操作" hidden>
+            <button id="btn-pick-img" class="composer-choice" type="button">${composerIcon('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>')}选图 / 拍照</button>
+            <button id="btn-paste-img" class="composer-choice" type="button">${composerIcon('<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>')}粘贴图片</button>
+          </div>
         </div>
       </div>
 
       <div id="sheet-root"></div>
-      <dialog id="attachment-dialog" class="session-dialog" data-session-dialog aria-labelledby="attachment-title">
-        <div class="session-dialog-head">
-          <h2 id="attachment-title">添加图片</h2>
-          <form method="dialog"><button class="icon-btn" type="submit" autofocus>关闭</button></form>
-        </div>
-        <div class="session-dialog-list">
-          <button id="btn-pick-img" class="session-dialog-option" type="button">选择图片 / 拍照</button>
-          <button id="btn-paste-img" class="session-dialog-option" type="button">粘贴剪贴板图片</button>
-        </div>
-      </dialog>
-      <dialog id="session-menu-dialog" class="session-dialog" data-session-dialog aria-labelledby="session-menu-title">
-        <div class="session-dialog-head">
-          <h2 id="session-menu-title">会话菜单</h2>
-          <form method="dialog"><button class="icon-btn" type="submit" autofocus>关闭</button></form>
-        </div>
-        <div class="session-dialog-list">
-          <button id="btn-preset" class="session-dialog-option" type="button" aria-haspopup="dialog"><span>Agent 预设</span><span id="session-preset-label" class="session-dialog-value"></span></button>
-        </div>
-      </dialog>
     </div>
   `
 
@@ -2137,7 +2124,7 @@ function mountSessionScreen() {
   let swipeStartY = 0
   screenEl?.addEventListener('touchstart', (e) => {
     swipeStartX = -1
-    if (state.sheet || e.target.closest('[data-session-dialog]') || e.touches.length !== 1) return
+    if (state.sheet || e.touches.length !== 1) return
     const t = e.touches[0]
     if (t.clientX <= 44) { swipeStartX = t.clientX; swipeStartY = t.clientY }
   }, { passive: true })
@@ -2177,31 +2164,37 @@ function mountSessionScreen() {
   })
   document.getElementById('btn-diff').addEventListener('click', () => openDiffSheet())
   const ta = document.getElementById('prompt-input')
-  const openDialogFrom = (button, dialog) => {
-    button.addEventListener('click', () => {
-      ta.blur()
-      dialog.showModal()
-    })
-    dialog.addEventListener('close', () => {
-      if (button.isConnected && !state.sheet && !document.querySelector('[data-session-dialog][open]')) {
-        button.focus({ preventScroll: true })
-      }
-      scheduleReadAcknowledgement()
-    })
-  }
-  const attachmentDialog = document.getElementById('attachment-dialog')
   const fileInput = document.getElementById('img-file')
-  openDialogFrom(document.getElementById('btn-attach'), attachmentDialog)
-  document.getElementById('btn-pick-img').addEventListener('click', () => {
-    attachmentDialog.close()
-    fileInput.click()
+  const attachButton = document.getElementById('btn-attach')
+  const attachments = document.getElementById('composer-attachments')
+  const pickImage = document.getElementById('btn-pick-img')
+  const setAttachmentsExpanded = (expanded) => {
+    const atTail = isChatAtTail()
+    if (!expanded && attachments.contains(document.activeElement)) attachButton.focus({ preventScroll: true })
+    attachments.hidden = !expanded
+    attachButton.setAttribute('aria-expanded', String(expanded))
+    // Read the final layout after the row and any new image preview are painted.
+    scrollChatBottom(atTail)
+  }
+  attachButton.addEventListener('pointerdown', preserveInputFocus)
+  attachButton.addEventListener('mousedown', preserveInputFocus)
+  attachButton.addEventListener('click', (event) => {
+    const expanded = attachments.hidden
+    setAttachmentsExpanded(expanded)
+    if (expanded && event.detail === 0 && document.activeElement !== ta) pickImage.focus({ preventScroll: true })
   })
-  const menuButton = document.getElementById('btn-session-menu')
-  const menuDialog = document.getElementById('session-menu-dialog')
-  openDialogFrom(menuButton, menuDialog)
-  document.getElementById('btn-preset').addEventListener('click', () => {
-    menuDialog.close()
-    void openPresetSheet(menuButton)
+  const dismissAttachments = (event) => {
+    if (event.key === 'Escape' && !attachments.hidden) {
+      event.preventDefault()
+      setAttachmentsExpanded(false)
+    }
+  }
+  attachButton.addEventListener('keydown', dismissAttachments)
+  attachments.addEventListener('keydown', dismissAttachments)
+  pickImage.addEventListener('click', () => fileInput.click())
+  document.getElementById('btn-preset').addEventListener('click', (event) => {
+    ta.blur()
+    void openPresetSheet(event.currentTarget)
   })
   document.getElementById('btn-model').addEventListener('click', (event) => void openModelSheet(event.currentTarget))
   document.getElementById('btn-effort').addEventListener('click', (event) => void openEffortSheet(event.currentTarget))
@@ -2261,7 +2254,6 @@ function mountSessionScreen() {
 
   // Start clipboard access during the original tap so iOS preserves user activation.
   document.getElementById('btn-paste-img').addEventListener('click', async () => {
-    attachmentDialog.close()
     const generation = sessionViewGeneration
     if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
       alert('当前浏览器不支持一键读取剪贴板图片，请在输入框长按选择「粘贴」。')
@@ -2282,7 +2274,10 @@ function mountSessionScreen() {
         }
       }
       if (generation !== sessionViewGeneration) return
-      if (found) updateImagePreviewRow()
+      if (found) {
+        setAttachmentsExpanded(false)
+        updateImagePreviewRow()
+      }
       else alert('剪贴板里没有检测到图片（先截屏点「拷贝并删除」后再点此按钮）')
     } catch (err) {
       if (generation === sessionViewGeneration) alert('读取剪贴板被拒或无图片，也可直接在输入框长按「粘贴」')
@@ -2299,6 +2294,7 @@ function mountSessionScreen() {
       const compressed = await compressImageBlob(file, file.name || 'photo.jpg')
       if (generation !== sessionViewGeneration) return
       state.pendingImages.push(compressed)
+      setAttachmentsExpanded(false)
       updateImagePreviewRow()
     } catch (err) {
       if (generation === sessionViewGeneration) alert(err?.message || '图片处理失败')
@@ -2384,7 +2380,9 @@ function updateSessionTopbarAndSendBtn() {
   const modelLabel = document.getElementById('composer-model-label')
   const effortBtn = document.getElementById('btn-effort')
   const effortLabel = document.getElementById('composer-effort-label')
+  const presetBtn = document.getElementById('btn-preset')
   const presetLabel = document.getElementById('session-preset-label')
+  const presetLock = document.getElementById('session-preset-lock')
   const ta = document.getElementById('prompt-input')
   if (dot) dot.className = `dot ${state.activeSessionRunning ? 'ok pulse' : state.hostOnline ? 'ok' : 'err'}`
   if (title) title.textContent = state.activeSessionTitle
@@ -2401,9 +2399,17 @@ function updateSessionTopbarAndSendBtn() {
     effortBtn.title = `推理强度：${effortLabel.textContent}`
     effortBtn.setAttribute('aria-label', effortBtn.title)
   }
-  if (presetLabel) {
+  if (presetBtn && presetLabel && presetLock) {
     const presetInfo = resolveActivePresetInfo()
-    presetLabel.textContent = presetInfo.locked ? `${presetInfo.label}（已锁定）` : presetInfo.label
+    const label = `模式：${presetInfo.label}`
+    const canSelect = state.hostOnline && state.activeSessionReady && !presetInfo.locked && presetInfo.presets.length > 0
+    presetLabel.textContent = label
+    presetLock.hidden = !presetInfo.locked
+    presetBtn.disabled = !canSelect
+    presetBtn.title = presetInfo.locked ? `${label}（已锁定；如需切换，请新建会话）` : label
+    presetBtn.setAttribute('aria-label', presetInfo.locked ? `${label}，已锁定` : canSelect ? `${label}，可切换 Agent 预设` : label)
+    if (canSelect) presetBtn.setAttribute('aria-haspopup', 'dialog')
+    else presetBtn.removeAttribute('aria-haspopup')
   }
   if (submitBtn) {
     const { primary, showSteer, disabled } = composerActions({
@@ -2921,7 +2927,9 @@ function closeSessionSheet() {
   state.sheet = null
   updateSheetRoot()
   if (opener?.isConnected) {
-    const target = opener.hidden ? document.getElementById('btn-model') : opener
+    let target = opener
+    if (opener.hidden) target = document.getElementById('btn-model')
+    else if (opener.disabled) target = document.getElementById('btn-back')
     target?.focus({ preventScroll: true })
   }
   scheduleReadAcknowledgement()
@@ -2934,7 +2942,7 @@ function updateSheetRoot() {
   // (including its send actions) or the top bar behind their backdrop.
   const modal = Boolean(state.sheet?.opener)
   for (const el of root.parentElement.children) {
-    if (el !== root && !el.matches('[data-session-dialog]')) el.inert = modal
+    if (el !== root) el.inert = modal
   }
   if (!state.sheet) {
     root.innerHTML = ''
