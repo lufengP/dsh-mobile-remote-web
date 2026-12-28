@@ -316,6 +316,13 @@ html, body {
   white-space: nowrap;
 }
 
+.ws-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
 .ws-new-btn {
   border: none;
   background: var(--accent-soft);
@@ -328,6 +335,11 @@ html, body {
   flex: none;
 }
 
+.ws-new-astra-btn {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+}
+
 .session-list {
   display: flex;
   flex-direction: column;
@@ -335,6 +347,10 @@ html, body {
 }
 
 .session-card {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -364,6 +380,7 @@ html, body {
 }
 
 .session-sub {
+  display: block;
   font-size: 12px;
   color: var(--text-2);
   margin-top: 3px;
@@ -380,6 +397,16 @@ html, body {
   padding: 2px 7px;
   border-radius: 999px;
   flex: none;
+}
+
+.badge-unread {
+  flex: none;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 /* Chat view */
@@ -721,6 +748,15 @@ html, body {
   gap: 8px;
   padding-top: 2px;
 }
+.composer-toolbar:has(#btn-steer:not([hidden])) {
+  flex-wrap: wrap;
+}
+.composer-toolbar:has(#btn-steer:not([hidden])) .composer-tools-right {
+  margin-left: auto;
+}
+@media (max-width: 395px) {
+  .composer-toolbar:has(#btn-steer:not([hidden])) .composer-tools-left { flex: 1 0 100%; }
+}
 .composer-tools-left {
   display: flex;
   align-items: center;
@@ -808,6 +844,39 @@ html, body {
   color: var(--accent);
 }
 .composer-effort-btn .effort-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-preset-btn {
+  height: 28px;
+  max-width: 112px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+.composer-preset-btn:active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.composer-preset-btn.locked {
+  opacity: 0.68;
+}
+.composer-preset-btn .preset-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -918,18 +987,49 @@ html, body {
   transition: opacity 0.15s ease, transform 0.1s ease;
 }
 .send-btn:active { transform: scale(0.94); }
-.send-btn.empty { opacity: 0.38; }
+.send-btn:disabled, .queue-withdraw:disabled { opacity: 0.42; cursor: default; }
 .send-btn svg {
   width: 18px;
   height: 18px;
   display: block;
 }
-.send-btn.steer {
+.send-btn.steer,
+.send-btn.queue {
   width: auto;
+  min-height: 40px;
   padding: 0 12px;
-  background: #d97706;
-  opacity: 1;
+  white-space: nowrap;
 }
+.send-btn.steer { border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.send-btn[hidden] { display: none; }
+.send-btn:focus-visible, .queue-withdraw:focus-visible, .session-card:focus-visible, .latest-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.latest-btn, .queue-withdraw {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface-2);
+  font: inherit;
+  cursor: pointer;
+}
+.latest-btn { align-self: flex-end; margin: 2px 12px; padding: 6px 10px; font-size: 12px; }
+.composer-status { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+.composer-status:empty { position: absolute; }
+.session-queue {
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 13px;
+}
+.session-queue summary { cursor: pointer; }
+#session-queue-list { max-height: 120px; overflow: auto; }
+.session-queue-row { display: flex; align-items: center; gap: 8px; padding-top: 5px; }
+.session-queue-row > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queue-withdraw { flex: none; min-height: 34px; padding: 0 9px; }
 
 .img-preview-row {
   display: flex;
@@ -1032,6 +1132,7 @@ html, body {
   .action-title { color: #b45309; }
   .banner-alert { color: #92400e; background: rgba(245, 158, 11, 0.16); }
   .ws-new-btn { color: #1d4ed8; }
+  .ws-new-astra-btn { background: rgba(5, 150, 105, 0.12); color: #047857; }
   .ws-more-btn { color: #2563eb; border-color: rgba(37, 99, 235, 0.3); }
   .tool-chip { color: #1d4ed8; }
   .steps-group, .tool-res { background: rgba(0, 0, 0, 0.025); }

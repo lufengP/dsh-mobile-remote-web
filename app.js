@@ -292,7 +292,10 @@ function openZoomLightbox({ kind, content }) {
     }
   }
 
-  el.querySelector('#lb-close').addEventListener('click', () => el.remove())
+  el.querySelector('#lb-close').addEventListener('click', () => {
+    el.remove()
+    scheduleReadAcknowledgement()
+  })
   el.querySelector('#lb-in').addEventListener('click', () => applyScale(scale * 1.35))
   el.querySelector('#lb-out').addEventListener('click', () => applyScale(scale / 1.35))
   resetBtn.addEventListener('click', () => applyScale(kind === 'svg' && baseW > 600 ? 1 : 1))
@@ -612,8 +615,16 @@ const state = {
   activeSessionTitle: '',
   activeSessionRunning: false,
   activeSessionCursor: 0,
+  activeSessionReady: false,
+  activeQueue: [],
+  canUnqueue: false,
+  activeReading: null,
+  renderedThroughTurn: 0,
   activeModel: null,
+  activePreset: null,
+  activePresetLocked: false,
   modelCatalog: null,
+  presets: [],
   overviewHash: '',
   items: [],
   streamText: '',
@@ -640,8 +651,24 @@ const WS_PONG_TIMEOUT_MS = 6000
 const WS_RESUME_PROBE_MS = 3000
 const rpcPending = new Map()
 let rpcCounter = 0
+let rpcSend = Promise.resolve()
 let modelCatalogPromise = null
 let modelCatalogFresh = false
+let presetsPromise = null
+let presetsFresh = false
+let sessionViewGeneration = 0
+let readingChange = 0
+let queueChange = 0
+let readAck = null
+let readFrame = null
+let refreshOverviewList = null
+
+const ASTRA_BUDGET_PRESET_ID = 'astra-budget'
+const ASTRA_HIGH_SELECTION = {
+  provider: 'dsh-proxy',
+  model: 'gpt-6.3-astra',
+  reasoningEffort: 'high',
+}
 
 // ---------------------------------------------------------------------------
 // Local-First IndexedDB Cache (Overview, Sessions, Model Catalog, Drafts)
@@ -766,6 +793,8 @@ function persistActiveSessionCache() {
     cursor: state.activeSessionCursor,
     items: state.items.slice(-120),
     activeModel: state.activeModel,
+    activePreset: state.activePreset,
+    activePresetLocked: state.activePresetLocked,
     updatedAt: Date.now(),
   }).then(() => cachePruneSessions())
 }
@@ -869,31 +898,69 @@ function ensureModelCatalog() {
     })
 }
 
+function hasAstraBudgetPreset() {
+  return Array.isArray(state.presets) && state.presets.some((p) => p && p.id === ASTRA_BUDGET_PRESET_ID && !p.broken)
+}
+
+function resolveActivePresetInfo() {
+  const list = Array.isArray(state.presets) ? state.presets : []
+  const id = state.activePreset || ''
+  const found = id ? list.find((p) => p.id === id) : list.find((p) => p.isDefault)
+  const label = found ? (found.name || found.id) : (id || '默认')
+  return {
+    id: id || found?.id || '',
+    label,
+    locked: Boolean(state.activePresetLocked),
+    presets: list.filter((p) => !p.broken),
+  }
+}
+
+function ensurePresets() {
+  if ((state.presets.length > 0 && presetsFresh) || presetsPromise || !state.hostOnline) return
+  presetsPromise = sendRpc('rpc/presets')
+    .then((data) => {
+      const list = Array.isArray(data?.presets) ? data.presets : []
+      state.presets = list
+      presetsFresh = true
+      cachePut('meta', { key: 'presets', data: list, updatedAt: Date.now() })
+      if (state.view === 'overview') renderOverviewView()
+      else if (state.view === 'session') updateSessionTopbarAndSendBtn()
+    })
+    .catch(() => {})
+    .finally(() => {
+      presetsPromise = null
+    })
+}
+
 function defaultRelayUrl() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${location.host}/ws`
 }
 
 function sendRpc(type, payload = {}, timeoutMs = 20000) {
-  return new Promise(async (resolve, reject) => {
+  return new Promise((resolve, reject) => {
     if (!ws || ws.readyState !== 1 || !cipher) {
       reject(new Error('未连接到电脑端 DSH'))
       return
     }
-    const reqId = `r${++rpcCounter}_${Date.now()}`
+    const socket = ws
+    const activeCipher = cipher
+    const reqId = globalThis.crypto?.randomUUID?.() || `r${++rpcCounter}_${Date.now()}`
     const timer = setTimeout(() => {
       rpcPending.delete(reqId)
-      reject(new Error('请求超时'))
+      reject(Object.assign(new Error('请求超时'), { unconfirmed: true }))
     }, timeoutMs)
     rpcPending.set(reqId, { resolve, reject, timer })
-    try {
-      const envelope = await cipher.encrypt({ type, reqId, ...payload })
-      ws.send(JSON.stringify({ kind: 'e2ee', envelope }))
-    } catch (err) {
+    rpcSend = rpcSend.then(async () => {
+      if (ws !== socket || !rpcPending.has(reqId)) return
+      const envelope = await activeCipher.encrypt({ type, reqId, ...payload })
+      if (ws !== socket || !rpcPending.has(reqId)) return
+      socket.send(JSON.stringify({ kind: 'e2ee', envelope }))
+    }).catch((err) => {
       clearTimeout(timer)
       rpcPending.delete(reqId)
       reject(err)
-    }
+    })
   })
 }
 
@@ -905,7 +972,7 @@ function rejectAllPendingRpc(message) {
   for (const [reqId, entry] of rpcPending.entries()) {
     clearTimeout(entry.timer)
     rpcPending.delete(reqId)
-    entry.reject(new Error(message))
+    entry.reject(Object.assign(new Error(message), { unconfirmed: true }))
   }
 }
 
@@ -957,7 +1024,8 @@ async function connectRelay() {
   updateUi('status')
 
   try {
-    cipher = await MobileE2EECipher.create(state.pairing.roomId, state.pairing.masterKey)
+    const activeCipher = await MobileE2EECipher.create(state.pairing.roomId, state.pairing.masterKey)
+    cipher = activeCipher
     const chId = await deriveChannelId(state.pairing.roomId)
     const base = new URL(state.pairing.relayUrl || defaultRelayUrl())
     base.searchParams.set('ch', chId)
@@ -965,6 +1033,8 @@ async function connectRelay() {
 
     const sock = new WebSocket(base.toString())
     ws = sock
+    rpcSend = Promise.resolve()
+    let inbound = Promise.resolve()
 
     sock.addEventListener('open', () => {
       if (ws !== sock) return
@@ -994,13 +1064,14 @@ async function connectRelay() {
         if (state.hostOnline && !wasOnline) refreshCurrentView()
         return
       }
-      if (frame.kind === 'e2ee' && frame.envelope && cipher) {
-        try {
-          const msg = await cipher.decrypt(frame.envelope)
-          handleHostMessage(msg)
-        } catch (err) {
-          console.warn('E2EE decrypt failed', err)
-        }
+      if (frame.kind === 'e2ee' && frame.envelope) {
+        // Keep state snapshots and their subsequent updates in wire order.
+        inbound = inbound.then(async () => {
+          if (ws !== sock) return
+          const message = await activeCipher.decrypt(frame.envelope)
+          if (ws !== sock) return
+          handleHostMessage(message)
+        }).catch((err) => console.warn('Host message handling failed', err))
       }
     })
 
@@ -1068,6 +1139,35 @@ function handleHostMessage(msg) {
     return
   }
 
+  if (msg.type === 'event/session-reading') {
+    readingChange++
+    const sess = state.sessions.find((s) => s.sessionId === msg.sessionId)
+    if (sess) sess.reading = msg.reading
+    if (state.view === 'overview' && sess) {
+      const card = [...document.querySelectorAll('[data-open-session]')].find((el) => el.dataset.openSession === msg.sessionId)
+      if (card) card.querySelector('.badge-unread').hidden = !isUnread(msg.reading)
+      else if (isUnread(msg.reading)) refreshOverviewList?.()
+    }
+    if (state.activeSessionId === msg.sessionId) {
+      state.activeReading = msg.reading
+      scheduleReadAcknowledgement()
+    }
+    return
+  }
+
+  if (msg.type === 'event/session-completed' && msg.sessionId === state.activeSessionId) {
+    state.renderedThroughTurn = Math.max(state.renderedThroughTurn, Number(msg.throughTurn) || 0)
+    scheduleReadAcknowledgement()
+    return
+  }
+
+  if (msg.type === 'event/session-queue' && msg.sessionId === state.activeSessionId) {
+    queueChange++
+    state.activeQueue = msg.queue || []
+    updateSessionQueue()
+    return
+  }
+
   if (msg.type === 'event/tool-activity' && msg.sessionId === state.activeSessionId) {
     if (msg.status === 'running') {
       const idx = state.activeTools.findIndex((t) => (msg.callId && t.callId === msg.callId) || (!msg.callId && t.toolName === msg.toolName))
@@ -1099,20 +1199,23 @@ function handleHostMessage(msg) {
   }
 
   if (msg.type === 'event/stream-start' && msg.sessionId === state.activeSessionId) {
+    const followTail = isChatAtTail()
     state.streamText = ''
     state.streamReasoning = ''
     state.activeSessionRunning = true
     updateSessionTopbarAndSendBtn()
     updateSessionStream()
-    scrollChatBottom()
+    if (followTail) scrollChatBottom(true)
     return
   }
 
   if (msg.type === 'event/stream-delta' && msg.sessionId === state.activeSessionId) {
+    const followTail = isChatAtTail()
     if (msg.textDelta) state.streamText += msg.textDelta
     if (msg.reasoningDelta) state.streamReasoning += msg.reasoningDelta
     updateSessionStream()
-    scrollChatBottom()
+    if (followTail) scrollChatBottom(true)
+    else updateLatestButton()
     return
   }
 
@@ -1130,9 +1233,18 @@ function handleHostMessage(msg) {
     return
   }
 
+  if (msg.type === 'event/session-preset' && msg.sessionId === state.activeSessionId) {
+    state.activePreset = msg.agentPreset || null
+    if (typeof msg.locked === 'boolean') state.activePresetLocked = msg.locked
+    persistActiveSessionCache()
+    updateSessionTopbarAndSendBtn()
+    return
+  }
+
   if (msg.type === 'event/session-item' && msg.sessionId === state.activeSessionId && msg.item) {
     const exists = state.items.some((it) => it.seq === msg.item.seq && it.kind === msg.item.kind)
     if (!exists) {
+      const followTail = isChatAtTail()
       state.items = mergeItemsBySeq(state.items, [msg.item])
       if (msg.item.seq && msg.item.seq > state.activeSessionCursor) {
         state.activeSessionCursor = msg.item.seq
@@ -1144,7 +1256,8 @@ function handleHostMessage(msg) {
       persistActiveSessionCache()
       updateSessionMessages()
       updateSessionStream()
-      scrollChatBottom()
+      if (followTail) scrollChatBottom(true)
+      else updateLatestButton()
     }
     return
   }
@@ -1185,6 +1298,7 @@ function handleHostMessage(msg) {
 async function refreshOverview() {
   try {
     const data = await sendRpc('rpc/overview', { sinceHash: state.overviewHash || undefined })
+    ensurePresets()
     if (data.unchanged) {
       state.errorBanner = ''
       return
@@ -1218,25 +1332,38 @@ async function openSession(sessionId, title = '') {
   const found = state.sessions.find((s) => s.sessionId === sessionId)
   state.activeSessionTitle = title || found?.title || sessionId.slice(0, 12)
   if (switching) {
+    sessionViewGeneration++
     state.items = []
+    state.pendingImages = []
+    state.activeSessionRunning = Boolean(found?.running)
+    state.activeSessionReady = false
+    state.activeQueue = []
+    state.canUnqueue = false
+    state.activeReading = null
+    state.renderedThroughTurn = 0
     state.activeSessionCursor = 0
     state.streamText = ''
     state.streamReasoning = ''
     state.activeTools = []
     state.activeModel = null
+    state.activePreset = null
+    state.activePresetLocked = false
     state.sheet = null
     mountSessionScreen()
 
+    const generation = sessionViewGeneration
     // 0ms Local-First render from IndexedDB cache + restore draft
     const [cached, draft] = await Promise.all([
       cacheGet('sessions', sessionId),
       cacheGet('drafts', sessionId),
     ])
-    if (state.activeSessionId !== sessionId) return
+    if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
     if (cached) {
       state.items = Array.isArray(cached.items) ? cached.items : []
       state.activeSessionCursor = Number(cached.cursor) || 0
       if (cached.activeModel) state.activeModel = normalizeModelRef(cached.activeModel)
+      if (cached.activePreset !== undefined) state.activePreset = cached.activePreset || null
+      if (typeof cached.activePresetLocked === 'boolean') state.activePresetLocked = cached.activePresetLocked
       updateSessionTopbarAndSendBtn()
       updateSessionMessages()
       scrollChatBottom(true)
@@ -1249,26 +1376,40 @@ async function openSession(sessionId, title = '') {
       }
     }
   }
+  const generation = sessionViewGeneration
+  const queueVersion = queueChange
+  const readingVersion = readingChange
   ensureModelCatalog()
+  ensurePresets()
 
   try {
     const data = await sendRpc('rpc/session-open', {
       sessionId,
       maxMessages: 80,
       sinceSeq: state.activeSessionCursor || 0,
+      sessionControls: true,
     })
-    if (state.activeSessionId !== sessionId) return
+    if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
+    const wasAtTail = isChatAtTail()
     const prevLen = state.items.length
     if (data.syncMode === 'delta') {
       if (Array.isArray(data.items) && data.items.length > 0) {
         state.items = mergeItemsBySeq(state.items, data.items)
       }
     } else {
-      state.items = data.items || []
+      const liveTail = state.items.filter((item) => item.seq > data.cursor)
+      state.items = mergeItemsBySeq(data.items || [], liveTail)
     }
     state.activeSessionCursor = Math.max(state.activeSessionCursor, Number(data.cursor) || 0)
     state.activeSessionRunning = Boolean(data.state?.running)
+    state.activeSessionReady = true
+    if (queueVersion === queueChange) state.activeQueue = data.queue || []
+    state.canUnqueue = data.canUnqueue === true
+    if (readingVersion === readingChange || !state.activeReading) state.activeReading = data.reading || null
+    state.renderedThroughTurn = Math.max(state.renderedThroughTurn, Number(data.throughTurn) || 0)
     state.activeModel = normalizeModelRef(data.currentModel)
+    if (data.agentPreset !== undefined) state.activePreset = data.agentPreset || null
+    if (typeof data.presetLocked === 'boolean') state.activePresetLocked = data.presetLocked
     for (const a of data.pendingApprovals || []) {
       if (!state.pendingApprovals.some((x) => x.id === a.id)) state.pendingApprovals.push(a)
     }
@@ -1277,13 +1418,17 @@ async function openSession(sessionId, title = '') {
     }
     persistActiveSessionCache()
     updateSessionTopbarAndSendBtn()
+    updateSessionQueue()
     if (data.syncMode !== 'delta' || state.items.length !== prevLen) {
       updateSessionMessages()
-      scrollChatBottom(true)
+      if (switching || wasAtTail) scrollChatBottom(true)
     }
     updateSessionStream()
     updateSessionActionDock()
+    updateLatestButton()
+    scheduleReadAcknowledgement()
   } catch (err) {
+    if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
     state.errorBanner = err?.message || '打开会话失败'
     updateSessionMessages()
   }
@@ -1299,11 +1444,55 @@ async function refreshCurrentView() {
 }
 
 function scrollChatBottom(force = false) {
+  const generation = sessionViewGeneration
   requestAnimationFrame(() => {
     const el = document.getElementById('chat-scroll')
-    if (!el) return
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 220
+    if (!el || generation !== sessionViewGeneration) return
+    const nearBottom = isChatAtTail()
     if (force || nearBottom) el.scrollTop = el.scrollHeight
+    updateLatestButton()
+    scheduleReadAcknowledgement()
+  })
+}
+
+function isUnread(reading) {
+  return Boolean(reading && (reading.manualUnread || reading.completedTurn > reading.readTurn))
+}
+
+function isChatAtTail() {
+  const el = document.getElementById('chat-scroll')
+  return Boolean(el && el.clientHeight > 0 && el.scrollHeight - el.scrollTop - el.clientHeight <= 8)
+}
+
+function updateLatestButton() {
+  const button = document.getElementById('btn-latest')
+  if (button) button.hidden = isChatAtTail()
+}
+
+function scheduleReadAcknowledgement() {
+  if (readFrame !== null) cancelAnimationFrame(readFrame)
+  const generation = sessionViewGeneration
+  readFrame = requestAnimationFrame(() => {
+    readFrame = null
+    const sessionId = state.activeSessionId
+    const reading = state.activeReading
+    const throughTurn = reading?.completedTurn
+    if (generation !== sessionViewGeneration || state.view !== 'session' || !sessionId || !state.activeSessionReady ||
+        !state.hostOnline || document.visibilityState !== 'visible' || !document.hasFocus() || state.sheet ||
+        document.querySelector('.lightbox') || !isChatAtTail() ||
+        !(throughTurn > reading?.readTurn) || throughTurn > state.renderedThroughTurn || readAck?.sessionId === sessionId) return
+    const ack = { sessionId }
+    readAck = ack
+    let acknowledged = false
+    sendRpc('rpc/session-acknowledge', { sessionId, throughTurn }).then(() => {
+      acknowledged = true
+      if (state.activeSessionId === sessionId && state.activeReading && generation === sessionViewGeneration) {
+        state.activeReading.readTurn = Math.max(state.activeReading.readTurn, throughTurn)
+      }
+    }).catch(() => {}).finally(() => {
+      if (readAck === ack) readAck = null
+      if (acknowledged) scheduleReadAcknowledgement()
+    })
   })
 }
 
@@ -1313,6 +1502,13 @@ function updateUi(reason) {
     return
   }
   if (state.view === 'session') {
+    if (reason === 'status' && !state.hostOnline) {
+      state.activeSessionReady = false
+      state.activeReading = null
+      state.renderedThroughTurn = 0
+      state.activeQueue = []
+      updateSessionQueue()
+    }
     if (state.mountedView !== 'session') mountSessionScreen()
     else if (reason === 'status') updateSessionTopbarAndSendBtn()
   } else {
@@ -1464,16 +1660,22 @@ function renderOverviewView() {
         list.forEach((sess, idx) => {
           const hasPending = state.pendingApprovals.some((a) => a.sessionId === sess.sessionId) ||
             state.pendingQuestions.some((x) => x.sessionId === sess.sessionId)
-          if (idx < DEFAULT_PER_WS || sess.running || hasPending) keep.add(sess.sessionId)
+          if (idx < DEFAULT_PER_WS || sess.running || hasPending || isUnread(sess.reading)) keep.add(sess.sessionId)
         })
         visible = list.filter((sess) => keep.has(sess.sessionId))
       }
       const hiddenCount = list.length - visible.length
+      const astraBtnHtml = hasAstraBudgetPreset()
+        ? `<button class="ws-new-btn ws-new-astra-btn" data-new-astra-ws="${esc(w.id)}" title="新建：Astra 省费 + Astra High">Astra 省费</button>`
+        : ''
       html += `
         <div class="ws-group">
           <div class="ws-header">
             <span class="ws-name">${esc(w.title || w.path)} (${list.length})</span>
-            <button class="ws-new-btn" data-new-ws="${esc(w.id)}">+ 新会话</button>
+            <div class="ws-header-actions">
+              ${astraBtnHtml}
+              <button class="ws-new-btn" data-new-ws="${esc(w.id)}">+ 新会话</button>
+            </div>
           </div>
           <div class="session-list">
             ${list.length === 0 ? `<div class="session-card" style="color:var(--text-2);font-size:13px">暂无活跃会话</div>` : visible.map(renderSessionCard).join('')}
@@ -1544,6 +1746,20 @@ function renderOverviewView() {
         }
       })
     })
+    container.querySelectorAll('[data-new-astra-ws]').forEach((el) => {
+      el.addEventListener('click', async () => {
+        try {
+          const created = await sendRpc('rpc/session-create', {
+            workspaceId: el.dataset.newAstraWs,
+            agentPreset: ASTRA_BUDGET_PRESET_ID,
+            modelSelection: ASTRA_HIGH_SELECTION,
+          })
+          if (created?.sessionId) openSession(created.sessionId, 'New Session')
+        } catch (err) {
+          alert(err?.message || '新建 Astra 省费会话失败')
+        }
+      })
+    })
     container.querySelectorAll('[data-toggle-ws]').forEach((el) => {
       el.addEventListener('click', () => {
         const id = el.dataset.toggleWs
@@ -1567,6 +1783,7 @@ function renderOverviewView() {
     const clr = document.getElementById('overview-search-clear')
     if (clr) clr.style.display = state.searchQuery ? '' : 'none'
   }
+  refreshOverviewList = refreshListOnly
 
   const searchEl = document.getElementById('overview-search')
   if (searchEl) {
@@ -1594,14 +1811,6 @@ function renderOverviewView() {
     state.showAllSessions = !state.showAllSessions
     if (!state.showAllSessions) state.expandedWorkspaces.clear()
     renderOverviewView()
-  })
-  root.querySelectorAll('[data-toggle-ws]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const id = el.dataset.toggleWs
-      if (state.expandedWorkspaces.has(id)) state.expandedWorkspaces.delete(id)
-      else state.expandedWorkspaces.add(id)
-      renderOverviewView()
-    })
   })
   document.getElementById('btn-copy-pair')?.addEventListener('click', async () => {
     if (!state.pairing) return
@@ -1636,35 +1845,24 @@ function renderOverviewView() {
     const first = state.pendingApprovals[0] || state.pendingQuestions[0]
     if (first?.sessionId) openSession(first.sessionId)
   })
-  root.querySelectorAll('[data-open-session]').forEach((el) => {
-    el.addEventListener('click', () => openSession(el.dataset.openSession))
-  })
-  root.querySelectorAll('[data-new-ws]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      try {
-        const created = await sendRpc('rpc/session-create', { workspaceId: el.dataset.newWs })
-        if (created?.sessionId) openSession(created.sessionId, 'New Session')
-      } catch (err) {
-        alert(err?.message || '新建会话失败')
-      }
-    })
-  })
+  bindOverviewListEvents(document.getElementById('overview-list'))
 }
 
 function renderSessionCard(s) {
   const pending = state.pendingApprovals.filter((a) => a.sessionId === s.sessionId).length +
     state.pendingQuestions.filter((q) => q.sessionId === s.sessionId).length
   return `
-    <div class="session-card" data-open-session="${esc(s.sessionId)}">
-      <div class="session-main">
-        <div class="session-title">
+    <button type="button" class="session-card" data-open-session="${esc(s.sessionId)}">
+      <span class="session-main">
+        <span class="session-title">
           ${s.running ? '<span class="dot ok pulse"></span>' : ''}
           <span>${esc(s.title)}</span>
-        </div>
-        <div class="session-sub">${esc(relTime(s.updatedAt))}${s.cwd ? ` · ${esc(s.cwd.split(/[\\/]/).pop())}` : ''}</div>
-      </div>
-      ${pending > 0 ? `<span class="badge-red">${pending} 待处理</span>` : '<span style="color:var(--text-2)">›</span>'}
-    </div>
+        </span>
+        <span class="session-sub">${esc(relTime(s.updatedAt))}${s.cwd ? ` · ${esc(s.cwd.split(/[\\/]/).pop())}` : ''}</span>
+      </span>
+      <span class="badge-unread" ${isUnread(s.reading) ? '' : 'hidden'}>未读</span>
+      ${pending > 0 ? `<span class="badge-red">${pending} 待处理</span>` : '<span aria-hidden="true" style="color:var(--text-2)">›</span>'}
+    </button>
   `
 }
 
@@ -1695,9 +1893,15 @@ function mountSessionScreen() {
 
       <div id="session-tool-bar"></div>
       <div id="session-action-dock"></div>
+      <button id="btn-latest" type="button" class="latest-btn" hidden>回到最新 ↓</button>
 
       <div class="composer">
+        <details id="session-queue" class="session-queue" hidden>
+          <summary id="session-queue-summary">待发送</summary>
+          <div id="session-queue-list"></div>
+        </details>
         <div class="composer-card">
+          <div id="composer-status" class="composer-status" role="status"></div>
           <div id="img-preview-row" class="img-preview-row" style="display:none"></div>
           <textarea id="prompt-input" rows="1" placeholder="输入指令或追问..."></textarea>
           <div class="composer-toolbar">
@@ -1720,9 +1924,13 @@ function mountSessionScreen() {
               <button id="btn-effort" type="button" class="composer-effort-btn" title="切换推理强度 (Effort)" style="display:none">
                 <span id="composer-effort-label" class="effort-label"></span>
               </button>
+              <button id="btn-preset" type="button" class="composer-preset-btn" title="切换 Agent 预设" style="display:none">
+                <span id="composer-preset-label" class="preset-label"></span>
+              </button>
             </div>
             <div class="composer-tools-right">
-              <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送"></button>
+              <button id="btn-steer" type="button" class="send-btn steer" title="在当前任务的后续步骤使用这条消息" hidden disabled>立即纠偏</button>
+              <button id="btn-submit" type="button" class="send-btn empty" aria-label="发送" disabled></button>
             </div>
           </div>
         </div>
@@ -1734,6 +1942,7 @@ function mountSessionScreen() {
 
   const goBackToOverview = () => {
     document.getElementById('prompt-input')?.blur()
+    sessionViewGeneration++
     state.view = 'overview'
     state.activeSessionId = null
     state.sheet = null
@@ -1766,21 +1975,33 @@ function mountSessionScreen() {
     const active = document.activeElement
     if (active && active.id === 'prompt-input') active.blur()
   })
+  document.getElementById('chat-scroll')?.addEventListener('scroll', () => {
+    updateLatestButton()
+    scheduleReadAcknowledgement()
+  }, { passive: true })
+  document.getElementById('btn-latest').addEventListener('click', () => scrollChatBottom(true))
+  document.getElementById('session-queue-list').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-unqueue]')
+    if (button) void withdrawQueuedItem(button.dataset.unqueue, button)
+  })
   document.getElementById('btn-stop').addEventListener('click', async () => {
     try { await sendRpc('rpc/session-cancel', { sessionId: state.activeSessionId }) } catch {}
   })
   document.getElementById('btn-diff').addEventListener('click', () => openDiffSheet())
   document.getElementById('btn-model').addEventListener('click', () => openModelSheet())
   document.getElementById('btn-effort').addEventListener('click', () => openEffortSheet())
+  document.getElementById('btn-preset').addEventListener('click', () => openPresetSheet())
 
   const ta = document.getElementById('prompt-input')
   let draftTimer = null
+  let draftRevision = 0
   const autoResize = () => {
     ta.style.height = 'auto'
     ta.style.height = `${Math.min(140, Math.max(28, ta.scrollHeight))}px`
     updateSessionTopbarAndSendBtn()
   }
   ta.addEventListener('input', () => {
+    draftRevision++
     autoResize()
     clearTimeout(draftTimer)
     const sid = state.activeSessionId
@@ -1861,36 +2082,62 @@ function mountSessionScreen() {
   })
 
   let isSending = false
-  document.getElementById('btn-submit').addEventListener('click', async () => {
-    if (isSending) return
+  let unconfirmed = null
+  const submit = async (mode) => {
+    if (isSending || !state.activeSessionReady || !state.hostOnline || (mode === 'steer' && !state.activeSessionRunning)) return
+    const sessionId = state.activeSessionId
+    const generation = sessionViewGeneration
+    const wasRunning = state.activeSessionRunning
+    const original = ta.value
     const text = ta.value.trim()
     if (!text && state.pendingImages.length === 0) return
-    const mode = state.activeSessionRunning ? 'steer' : 'queue'
-    const images = state.pendingImages.map(({ name, mediaType, dataBase64 }) => ({ name, mediaType, dataBase64 }))
+    const sentImages = state.pendingImages.slice()
+    const revision = draftRevision
+    const images = sentImages.map(({ name, mediaType, dataBase64 }) => ({ name, mediaType, dataBase64 }))
+    const requestId = unconfirmed?.revision === revision && unconfirmed.mode === mode &&
+      unconfirmed.images.length === sentImages.length && unconfirmed.images.every((image, i) => image === sentImages[i])
+      ? unconfirmed.id : `mobile-${globalThis.crypto.randomUUID()}`
     const submitBtn = document.getElementById('btn-submit')
     isSending = true
-    if (submitBtn) submitBtn.disabled = true
+    submitBtn.dataset.sending = 'true'
+    updateSessionTopbarAndSendBtn()
+    setComposerStatus('正在提交…')
     try {
-      await sendRpc('rpc/session-prompt', {
-        sessionId: state.activeSessionId,
+      const result = await sendRpc('rpc/session-prompt', {
+        sessionId,
+        requestId,
+        sessionControls: true,
         text,
         mode,
         images,
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       })
-      ta.value = ''
-      autoResize()
-      if (state.activeSessionId) cacheDelete('drafts', state.activeSessionId)
-      state.pendingImages = []
+      if (state.activeSessionId !== sessionId || generation !== sessionViewGeneration) return
+      unconfirmed = null
+      if (draftRevision === revision && ta.value === original) {
+        clearTimeout(draftTimer)
+        ta.value = ''
+        autoResize()
+        cacheDelete('drafts', sessionId)
+      }
+      state.pendingImages = state.pendingImages.filter((image) => !sentImages.includes(image))
       updateImagePreviewRow()
-      scrollChatBottom(true)
+      const queued = result?.queued || state.activeQueue.some((item) => item.requestId === requestId)
+      setComposerStatus(mode === 'steer' ? '纠偏已提交' : queued ? '已排队' : wasRunning && result?.queued === undefined ? '已提交到电脑端' : '已发送')
+      if (wasRunning && mode === 'queue') void refreshSessionQueue(sessionId, generation)
     } catch (err) {
-      alert(err?.message || '发送失败')
+      if (state.activeSessionId !== sessionId || generation !== sessionViewGeneration) return
+      unconfirmed = err.unconfirmed ? { id: requestId, revision, images: sentImages, mode } : null
+      setComposerStatus(err.unconfirmed ? '发送结果未确认，请先查看会话或待发送列表' : err?.message || '发送失败')
+      if (err.unconfirmed && state.hostOnline) void refreshSessionQueue(sessionId, generation)
     } finally {
       isSending = false
-      if (submitBtn) submitBtn.disabled = false
+      delete submitBtn.dataset.sending
+      if (generation === sessionViewGeneration) updateSessionTopbarAndSendBtn()
     }
-  })
+  }
+  document.getElementById('btn-submit').addEventListener('click', () => void submit('queue'))
+  document.getElementById('btn-steer').addEventListener('click', () => void submit('steer'))
 
   updateSessionTopbarAndSendBtn()
   updateSessionMessages()
@@ -1904,9 +2151,12 @@ function updateSessionTopbarAndSendBtn() {
   const title = document.getElementById('session-title')
   const stopBtn = document.getElementById('btn-stop')
   const submitBtn = document.getElementById('btn-submit')
+  const steerBtn = document.getElementById('btn-steer')
   const modelLabel = document.getElementById('composer-model-label')
   const effortBtn = document.getElementById('btn-effort')
   const effortLabel = document.getElementById('composer-effort-label')
+  const presetBtn = document.getElementById('btn-preset')
+  const presetLabel = document.getElementById('composer-preset-label')
   const ta = document.getElementById('prompt-input')
   if (dot) dot.className = `dot ${state.activeSessionRunning ? 'ok pulse' : state.hostOnline ? 'ok' : 'err'}`
   if (title) title.textContent = state.activeSessionTitle
@@ -1923,18 +2173,92 @@ function updateSessionTopbarAndSendBtn() {
       effortBtn.style.display = 'none'
     }
   }
+  if (presetBtn && presetLabel) {
+    const presetInfo = resolveActivePresetInfo()
+    if (presetInfo.presets.length > 0 || state.activePreset) {
+      presetBtn.style.display = ''
+      presetBtn.classList.toggle('locked', presetInfo.locked)
+      presetBtn.title = presetInfo.locked ? `Agent 预设：${presetInfo.label}（已锁定）` : `切换 Agent 预设：${presetInfo.label}`
+      presetLabel.textContent = presetInfo.locked ? `🔒 ${presetInfo.label}` : presetInfo.label
+    } else {
+      presetBtn.style.display = 'none'
+    }
+  }
   if (submitBtn) {
     const hasContent = Boolean(ta?.value?.trim()) || state.pendingImages.length > 0
+    const disabled = !hasContent || !state.hostOnline || !state.activeSessionReady || submitBtn.dataset.sending === 'true'
+    submitBtn.disabled = disabled
+    if (steerBtn) {
+      steerBtn.hidden = !state.activeSessionRunning
+      steerBtn.disabled = disabled
+    }
     if (state.activeSessionRunning) {
-      submitBtn.textContent = '插嘴'
-      submitBtn.className = 'send-btn steer'
+      submitBtn.textContent = '排队发送'
+      submitBtn.setAttribute('aria-label', '排队发送')
+      submitBtn.title = '当前任务结束后发送'
+      submitBtn.className = 'send-btn queue'
     } else {
       submitBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>'
-      submitBtn.className = hasContent ? 'send-btn' : 'send-btn empty'
+      submitBtn.setAttribute('aria-label', '发送')
+      submitBtn.title = '发送'
+      submitBtn.className = 'send-btn'
     }
   }
   if (ta) {
-    ta.placeholder = state.activeSessionRunning ? '输入纠偏 / 排队消息...' : '输入指令或追问...'
+    ta.placeholder = state.activeSessionRunning ? '补充消息，默认排队发送…' : '输入指令或追问...'
+  }
+}
+
+function setComposerStatus(message) {
+  const status = document.getElementById('composer-status')
+  if (status) status.textContent = message
+}
+
+function updateSessionQueue() {
+  const details = document.getElementById('session-queue')
+  if (!details) return
+  const { activeQueue, canUnqueue } = state
+  details.hidden = activeQueue.length === 0
+  document.getElementById('session-queue-summary').textContent = `待发送 · ${activeQueue.length}`
+  document.getElementById('session-queue-list').innerHTML = activeQueue.map((item) => `
+    <div class="session-queue-row">
+      <span>${esc([item.text, item.images ? `图片 ${item.images} 张` : ''].filter(Boolean).join(' · ') || '补充消息')}</span>
+      ${canUnqueue ? `<button type="button" class="queue-withdraw" data-unqueue="${esc(item.id)}">撤回</button>` : ''}
+    </div>`).join('')
+}
+
+async function refreshSessionQueue(sessionId, generation) {
+  if (!state.canUnqueue || !state.hostOnline || !state.activeSessionReady) return
+  const version = queueChange
+  try {
+    const data = await sendRpc('rpc/session-queue', { sessionId })
+    if (state.activeSessionId !== sessionId || generation !== sessionViewGeneration || version !== queueChange) return
+    state.activeQueue = data.queue || []
+    updateSessionQueue()
+  } catch {}
+}
+
+async function withdrawQueuedItem(itemId, button) {
+  const sessionId = state.activeSessionId
+  const generation = sessionViewGeneration
+  if (!sessionId || !state.hostOnline || !state.canUnqueue || button.disabled) return
+  button.disabled = true
+  button.textContent = '撤回中…'
+  try {
+    const result = await sendRpc('rpc/session-unqueue', { sessionId, itemId })
+    if (generation !== sessionViewGeneration) return
+    state.activeQueue = state.activeQueue.filter((item) => item.id !== itemId)
+    updateSessionQueue()
+    setComposerStatus(result.removed ? '已撤回' : '消息已不在队列，无法撤回')
+  } catch (err) {
+    if (generation !== sessionViewGeneration) return
+    setComposerStatus(err.unconfirmed ? '撤回结果未确认，正在同步队列' : err.message || '撤回失败')
+  } finally {
+    if (generation === sessionViewGeneration) {
+      button.disabled = false
+      button.textContent = '撤回'
+      void refreshSessionQueue(sessionId, generation)
+    }
   }
 }
 
@@ -2322,6 +2646,49 @@ async function selectModelAndEffort(provider, model, reasoningEffort) {
   updateSessionTopbarAndSendBtn()
 }
 
+async function openPresetSheet() {
+  state.sheet = { kind: 'presets', loading: state.presets.length === 0 }
+  updateSheetRoot()
+  if (state.hostOnline) {
+    try {
+      const data = await sendRpc('rpc/presets')
+      const list = Array.isArray(data?.presets) ? data.presets : []
+      state.presets = list
+      presetsFresh = true
+      cachePut('meta', { key: 'presets', data: list, updatedAt: Date.now() })
+      state.sheet = { kind: 'presets', loading: false }
+      updateSheetRoot()
+      updateSessionTopbarAndSendBtn()
+    } catch (err) {
+      if (state.presets.length === 0) {
+        state.sheet = { kind: 'presets', loading: false, error: err?.message || '读取预设列表失败' }
+        updateSheetRoot()
+      }
+    }
+  } else if (state.sheet?.loading) {
+    state.sheet = { kind: 'presets', loading: false }
+    updateSheetRoot()
+  }
+}
+
+async function selectPreset(agentPreset) {
+  if (!state.activeSessionId || !agentPreset) return
+  if (state.activePresetLocked) {
+    alert('当前会话已开始对话，预设已锁定无法切换')
+    return
+  }
+  const res = await sendRpc('rpc/session-select-preset', {
+    sessionId: state.activeSessionId,
+    agentPreset,
+  })
+  state.activePreset = res?.agentPreset || agentPreset
+  state.activePresetLocked = Boolean(res?.locked)
+  persistActiveSessionCache()
+  state.sheet = null
+  updateSheetRoot()
+  updateSessionTopbarAndSendBtn()
+}
+
 function updateSheetRoot() {
   const root = document.getElementById('sheet-root')
   if (!root) return
@@ -2418,6 +2785,26 @@ function updateSheetRoot() {
         `
       }).join('')
     }
+  } else if (state.sheet.kind === 'presets') {
+    const presetInfo = resolveActivePresetInfo()
+    title = presetInfo.locked ? `Agent 预设 · ${esc(presetInfo.label)}（已锁定）` : '选择 Agent 预设'
+    if (state.sheet.loading) body = '<div style="color:var(--text-2);padding:20px;text-align:center">加载中...</div>'
+    else if (state.sheet.error) body = `<div style="color:var(--red);padding:12px">${esc(state.sheet.error)}</div>`
+    else if (!presetInfo.presets.length) body = '<div style="color:var(--text-2);padding:16px">当前未发现可用预设</div>'
+    else {
+      const lockNote = presetInfo.locked
+        ? '<div style="font-size:12px;color:var(--text-2);padding:4px 2px 10px">首轮对话开始后预设已锁定；如需切换，请新建会话。</div>'
+        : ''
+      body = lockNote + presetInfo.presets.map((p) => {
+        const isCur = p.id === presetInfo.id
+        return `
+          <button type="button" class="q-opt ${isCur ? 'selected' : ''}" data-pick-preset="${esc(p.id)}" ${presetInfo.locked ? 'disabled style="opacity:0.6;cursor:not-allowed"' : ''}>
+            <strong>${esc(p.name || p.id)}${p.isDefault ? ' · 默认' : ''}${isCur ? ' ✓' : ''}</strong>
+            ${p.description ? `<div style="font-size:11.5px;color:var(--text-2);margin-top:2px">${esc(p.description)}</div>` : ''}
+          </button>
+        `
+      }).join('')
+    }
   }
 
   root.innerHTML = `
@@ -2432,9 +2819,14 @@ function updateSheetRoot() {
     </div>
   `
 
-  document.getElementById('sheet-close')?.addEventListener('click', () => { state.sheet = null; updateSheetRoot() })
+  const closeSheet = () => {
+    state.sheet = null
+    updateSheetRoot()
+    scheduleReadAcknowledgement()
+  }
+  document.getElementById('sheet-close')?.addEventListener('click', closeSheet)
   document.getElementById('sheet-backdrop')?.addEventListener('click', (e) => {
-    if (e.target.id === 'sheet-backdrop') { state.sheet = null; updateSheetRoot() }
+    if (e.target.id === 'sheet-backdrop') closeSheet()
   })
   document.getElementById('diff-back')?.addEventListener('click', () => {
     if (state.sheet) { state.sheet.fileDiff = null; updateSheetRoot() }
@@ -2461,6 +2853,15 @@ function updateSheetRoot() {
         )
       } catch (err) {
         alert(err?.message || '切换模型失败')
+      }
+    })
+  })
+  root.querySelectorAll('[data-pick-preset]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      try {
+        await selectPreset(el.dataset.pickPreset)
+      } catch (err) {
+        alert(err?.message || '切换预设失败')
       }
     })
   })
@@ -2492,8 +2893,10 @@ if (window.visualViewport) {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.pairing) {
     sendPingProbe(WS_RESUME_PROBE_MS, true)
+    scheduleReadAcknowledgement()
   }
 })
+window.addEventListener('focus', scheduleReadAcknowledgement)
 window.addEventListener('online', () => {
   if (state.pairing) sendPingProbe(WS_RESUME_PROBE_MS, true)
 })
@@ -2501,8 +2904,9 @@ window.addEventListener('online', () => {
 if (!state.pairing) renderPairView()
 else {
   renderOverviewView()
-  Promise.all([cacheGet('meta', 'overview'), cacheGet('meta', 'modelCatalog')]).then(([ov, mc]) => {
+  Promise.all([cacheGet('meta', 'overview'), cacheGet('meta', 'modelCatalog'), cacheGet('meta', 'presets')]).then(([ov, mc, pr]) => {
     if (mc?.data && !state.modelCatalog) state.modelCatalog = mc.data
+    if (Array.isArray(pr?.data) && state.presets.length === 0) state.presets = pr.data
     if (ov && state.sessions.length === 0) {
       state.overviewHash = ov.hash || ''
       state.workspaces = ov.workspaces || []
