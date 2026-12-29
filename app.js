@@ -9,6 +9,8 @@
 
 import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './session-swipe.js?v=32'
 import { composerActions } from './composer-actions.js?v=32'
+import { addHistoryRange, applySessionOpenHistory, cachedHistoryTail, historyRange, historySections, mergeItemsBySeq } from './session-history.js?v=33'
+import { formatSessionUsage } from './session-usage.js?v=33'
 
 const STORAGE_KEY = 'dsh_mobile_remote_pairing_v1'
 const HKDF_SALT = new TextEncoder().encode('dsh-mobile-remote-v1')
@@ -619,6 +621,12 @@ const state = {
   activeSessionRunning: false,
   activeSessionCursor: 0,
   activeSessionReady: false,
+  historyRanges: [],
+  historyUnsupported: false,
+  historyError: null,
+  historyRequest: null,
+  browsingHistory: false,
+  activeUsage: null,
   overviewNotice: '',
   activeQueue: [],
   canUnqueue: false,
@@ -661,6 +669,7 @@ let modelCatalogFresh = false
 let presetsPromise = null
 let presetsFresh = false
 let sessionViewGeneration = 0
+let sessionOpenRequest = 0
 let readingChange = 0
 let queueChange = 0
 let readAck = null
@@ -795,24 +804,18 @@ async function cacheClearAll() {
 
 function persistActiveSessionCache() {
   if (!state.activeSessionId) return
+  const { items, range } = cachedHistoryTail(state.items, state.historyRanges, 120)
   cachePut('sessions', {
     sessionId: state.activeSessionId,
     title: state.activeSessionTitle,
     cursor: state.activeSessionCursor,
-    items: state.items.slice(-120),
+    items,
+    historyRange: range,
     activeModel: state.activeModel,
     activePreset: state.activePreset,
     activePresetLocked: state.activePresetLocked,
     updatedAt: Date.now(),
   }).then(() => cachePruneSessions())
-}
-
-function mergeItemsBySeq(existing, incoming) {
-  if (!incoming || incoming.length === 0) return existing
-  const byKey = new Map()
-  for (const it of existing) byKey.set(`${it.seq}:${it.kind}`, it)
-  for (const it of incoming) byKey.set(`${it.seq}:${it.kind}`, it)
-  return Array.from(byKey.values()).sort((a, b) => (a.seq || 0) - (b.seq || 0))
 }
 
 function normalizeModelRef(ref) {
@@ -1176,6 +1179,11 @@ function handleHostMessage(msg) {
     return
   }
 
+  if (msg.type === 'event/session-usage' && msg.sessionId === state.activeSessionId) {
+    applySessionUsage(msg.usage)
+    return
+  }
+
   if (msg.type === 'event/tool-activity' && msg.sessionId === state.activeSessionId) {
     if (msg.status === 'running') {
       const idx = state.activeTools.findIndex((t) => (msg.callId && t.callId === msg.callId) || (!msg.callId && t.toolName === msg.toolName))
@@ -1252,7 +1260,8 @@ function handleHostMessage(msg) {
   if (msg.type === 'event/session-item' && msg.sessionId === state.activeSessionId && msg.item) {
     const exists = state.items.some((it) => it.seq === msg.item.seq && it.kind === msg.item.kind)
     if (!exists) {
-      const followTail = isChatAtTail()
+      const followTail = !state.browsingHistory && isChatAtTail()
+      const anchor = followTail ? null : captureChatAnchor()
       state.items = mergeItemsBySeq(state.items, [msg.item])
       if (msg.item.seq && msg.item.seq > state.activeSessionCursor) {
         state.activeSessionCursor = msg.item.seq
@@ -1265,7 +1274,10 @@ function handleHostMessage(msg) {
       updateSessionMessages()
       updateSessionStream()
       if (followTail) scrollChatBottom(true)
-      else updateLatestButton()
+      else {
+        restoreChatAnchor(anchor)
+        updateLatestButton()
+      }
     }
     return
   }
@@ -1338,6 +1350,7 @@ async function refreshOverview() {
 
 async function openSession(sessionId, title = '') {
   const switching = state.view !== 'session' || state.activeSessionId !== sessionId
+  const request = ++sessionOpenRequest
   state.view = 'session'
   state.activeSessionId = sessionId
   const found = state.sessions.find((s) => s.sessionId === sessionId)
@@ -1346,9 +1359,15 @@ async function openSession(sessionId, title = '') {
     sessionViewGeneration++
     state.overviewNotice = ''
     state.items = []
+    state.historyRanges = []
+    state.historyUnsupported = false
+    state.historyError = null
+    state.historyRequest = null
+    state.browsingHistory = false
     state.pendingImages = []
     state.activeSessionRunning = Boolean(found?.running)
     state.activeSessionReady = false
+    state.activeUsage = null
     state.activeQueue = []
     state.canUnqueue = false
     state.activeReading = null
@@ -1370,51 +1389,60 @@ async function openSession(sessionId, title = '') {
       cacheGet('drafts', sessionId),
     ])
     if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
-    if (cached) {
+    if (cached && request === sessionOpenRequest) {
       state.items = Array.isArray(cached.items) ? cached.items : []
       state.activeSessionCursor = Number(cached.cursor) || 0
+      state.historyRanges = addHistoryRange([], cached.historyRange?.from, cached.historyRange?.to)
       if (cached.activeModel) state.activeModel = normalizeModelRef(cached.activeModel)
       if (cached.activePreset !== undefined) state.activePreset = cached.activePreset || null
       if (typeof cached.activePresetLocked === 'boolean') state.activePresetLocked = cached.activePresetLocked
       updateSessionTopbarAndSendBtn()
       updateSessionMessages()
+      updateHistoryControls()
       scrollChatBottom(true)
     }
-    if (draft?.text) {
+    const savedDraft = pendingDraftWrites.get(sessionId) ?? draft
+    if (savedDraft?.text) {
       const ta = document.getElementById('prompt-input')
-      if (ta && !ta.value) {
-        ta.value = draft.text
-        ta.dispatchEvent(new Event('input'))
+      if (ta && !ta.value && ta.dataset.edited !== 'true') {
+        ta.value = savedDraft.text
+        resizePromptInput(ta)
       }
     }
   }
+  if (request !== sessionOpenRequest) return
   const generation = sessionViewGeneration
   const queueVersion = queueChange
   const readingVersion = readingChange
+  const usageBeforeOpen = state.activeUsage
   ensureModelCatalog()
   ensurePresets()
 
   try {
+    // A live item may have arrived during reconnect before we recovered the
+    // missed events. Use the last *covered* cut, not the highest live item.
+    const sinceSeq = state.historyRanges.at(-1)?.to ?? (state.historyUnsupported ? state.activeSessionCursor : 0)
     const data = await sendRpc('rpc/session-open', {
       sessionId,
       maxMessages: 80,
-      sinceSeq: state.activeSessionCursor || 0,
+      sinceSeq,
       sessionControls: true,
     })
-    if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
-    const wasAtTail = isChatAtTail()
-    const prevLen = state.items.length
-    if (data.syncMode === 'delta') {
-      if (Array.isArray(data.items) && data.items.length > 0) {
-        state.items = mergeItemsBySeq(state.items, data.items)
-      }
-    } else {
-      const liveTail = state.items.filter((item) => item.seq > data.cursor)
-      state.items = mergeItemsBySeq(data.items || [], liveTail)
-    }
-    state.activeSessionCursor = Math.max(state.activeSessionCursor, Number(data.cursor) || 0)
+    if (request !== sessionOpenRequest || state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
+    const followTail = !state.browsingHistory && (switching || isChatAtTail())
+    const anchor = followTail ? null : captureChatAnchor()
+    const history = applySessionOpenHistory(data, sinceSeq, state.items, state.historyRanges)
+    state.items = history.items
+    state.historyRanges = history.ranges
+    state.historyUnsupported = data.hasMore === true && !historyRange(data.historyStartSeq, data.cursor)
+    state.activeSessionCursor = data.cursor < sinceSeq ? Math.max(0, data.cursor) : Math.max(state.activeSessionCursor, Number(data.cursor) || 0)
+    state.errorBanner = ''
     state.activeSessionRunning = Boolean(data.state?.running)
     state.activeSessionReady = true
+    // A fresh host snapshot may no longer expose usage, or the log may have
+    // been replaced. Don't keep stale data, but don't erase a newer live frame.
+    if (state.activeUsage === usageBeforeOpen && (!data.usage || data.cursor < sinceSeq)) state.activeUsage = null
+    applySessionUsage(data.usage)
     if (queueVersion === queueChange) state.activeQueue = data.queue || []
     state.canUnqueue = data.canUnqueue === true
     if (readingVersion === readingChange || !state.activeReading) state.activeReading = data.reading || null
@@ -1431,18 +1459,71 @@ async function openSession(sessionId, title = '') {
     persistActiveSessionCache()
     updateSessionTopbarAndSendBtn()
     updateSessionQueue()
-    if (data.syncMode !== 'delta' || state.items.length !== prevLen) {
-      updateSessionMessages()
-      if (switching || wasAtTail) scrollChatBottom(true)
-    }
+    updateSessionMessages()
+    updateHistoryControls()
     updateSessionStream()
     updateSessionActionDock()
+    if (followTail) scrollChatBottom(true)
+    else restoreChatAnchor(anchor)
     updateLatestButton()
     scheduleReadAcknowledgement()
   } catch (err) {
-    if (state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
+    if (request !== sessionOpenRequest || state.activeSessionId !== sessionId || sessionViewGeneration !== generation) return
     state.errorBanner = err?.message || '打开会话失败'
     updateSessionMessages()
+    updateHistoryControls()
+    updateSessionUsage()
+  }
+}
+
+function historyBoundary(beforeSeq) {
+  const ranges = state.historyRanges
+  return beforeSeq === undefined ? ranges.find((range, index) => index > 0 || range.from > 0)
+    : ranges.find((range) => range.from === beforeSeq && range.from > 0)
+}
+
+async function loadOlderHistory(beforeSeq) {
+  const range = historyBoundary(beforeSeq)
+  if (!range || !state.activeSessionId || !state.hostOnline || !state.activeSessionReady || state.historyUnsupported || state.historyRequest) return
+  const sessionId = state.activeSessionId
+  const generation = sessionViewGeneration
+  const request = { beforeSeq: range.from, throughSeq: range.to }
+  state.browsingHistory = true
+  state.historyRequest = request
+  state.historyError = null
+  updateHistoryControls()
+  updateLatestButton()
+  try {
+    const data = await sendRpc('rpc/session-history', { sessionId, ...request })
+    if (sessionViewGeneration !== generation || state.historyRequest !== request) return
+    const page = historyRange(data.historyStartSeq, request.beforeSeq - 1)
+    if (data.sessionId !== sessionId || data.cursor !== request.throughSeq || !page || !Array.isArray(data.items) ||
+        data.items.some((item) => !item || !Number.isSafeInteger(item.seq) || item.seq < page.from || item.seq > page.to)) {
+      throw new Error('Invalid history page')
+    }
+    const anchor = captureChatAnchor()
+    const focusedLoad = document.activeElement?.closest('.history-load-btn')
+    state.items = mergeItemsBySeq(state.items, data.items)
+    state.historyRanges = addHistoryRange(state.historyRanges, page.from, page.to)
+    updateSessionMessages()
+    updateHistoryControls()
+    restoreChatAnchor(anchor)
+    if (focusedLoad && (!focusedLoad.isConnected || focusedLoad.hidden)) {
+      const control = document.getElementById('history-start')
+      const fallback = control?.hidden ? document.getElementById('chat-scroll') : control
+      fallback?.focus({ preventScroll: true })
+    }
+    updateLatestButton()
+    persistActiveSessionCache()
+  } catch (err) {
+    if (sessionViewGeneration !== generation || state.historyRequest !== request) return
+    state.historyUnsupported = /^(?:Unknown RPC type:|电脑端暂不支持加载历史消息|电脑端未返回有效的历史消息分页)/.test(err?.message)
+    state.historyError = state.historyUnsupported ? null : request.beforeSeq
+  } finally {
+    if (sessionViewGeneration === generation && state.historyRequest === request) {
+      state.historyRequest = null
+      updateHistoryControls()
+    }
   }
 }
 
@@ -1465,16 +1546,72 @@ async function refreshCurrentView() {
   }
 }
 
+function captureChatAnchor() {
+  const scroll = document.getElementById('chat-scroll')
+  if (!scroll) return null
+  const { top, bottom } = scroll.getBoundingClientRect()
+  const elements = [...scroll.querySelectorAll('#session-messages [data-history-key]')]
+  // Prefer a visible step within a potentially very tall expanded group.
+  const visible = (el) => {
+    const rect = el.getBoundingClientRect()
+    return rect.bottom > top && rect.top < bottom && rect.height > 0
+  }
+  const firstBlock = elements.find((el) => el.parentElement.id === 'session-messages' && visible(el))
+  const el = elements.find((el) => firstBlock?.contains(el) && el !== firstBlock && visible(el)) || firstBlock
+  return { scroll, key: el?.dataset.historyKey, offset: el ? el.getBoundingClientRect().top - top : 0 }
+}
+
+function restoreChatAnchor(anchor) {
+  if (!anchor?.key || !anchor.scroll.isConnected) return
+  const el = [...anchor.scroll.querySelectorAll('[data-history-key]')].find((node) => node.dataset.historyKey === anchor.key)
+  if (!el) return
+  const top = el.getBoundingClientRect().top - anchor.scroll.getBoundingClientRect().top
+  anchor.scroll.scrollTop += top - anchor.offset
+}
+
 function scrollChatBottom(force = false) {
   const generation = sessionViewGeneration
   requestAnimationFrame(() => {
     const el = document.getElementById('chat-scroll')
-    if (!el || generation !== sessionViewGeneration) return
+    if (!el || generation !== sessionViewGeneration || state.browsingHistory) return
     const nearBottom = isChatAtTail()
     if (force || nearBottom) el.scrollTop = el.scrollHeight
     updateLatestButton()
     scheduleReadAcknowledgement()
   })
+}
+
+function updateHistoryControls() {
+  const start = document.getElementById('history-start')
+  const jump = document.getElementById('btn-history-jump')
+  if (!start || !jump) return
+  const ranges = state.historyRanges
+  const first = ranges[0]
+  const hasOlder = first?.from > 0
+  const scroll = document.getElementById('chat-scroll')
+  const transcript = document.getElementById('session-messages')
+  const longTranscript = scroll?.clientHeight > 0 && transcript?.offsetHeight > scroll.clientHeight
+  start.hidden = !hasOlder && !state.historyUnsupported && (!first || state.items.length === 0 || (ranges.length > 1 && !longTranscript))
+  jump.hidden = !hasOlder && !state.historyUnsupported && ranges.length < 2 && (!first || !longTranscript)
+  for (const control of [start, ...document.querySelectorAll('.history-gap')]) {
+    const gap = control !== start
+    const beforeSeq = gap ? Number(control.dataset.beforeSeq) : first?.from ?? 0
+    const button = control.querySelector('.history-load-btn')
+    const status = control.querySelector('.history-hint')
+    const pending = state.historyRequest?.beforeSeq === beforeSeq
+    const offline = !state.hostOnline || !state.activeSessionReady
+    const canLoad = !state.historyUnsupported && beforeSeq > 0
+    const failed = state.historyError === beforeSeq
+    const label = pending ? '正在加载…' : failed ? '重试加载' : gap ? '补齐中间消息' : '加载更早消息'
+    const hint = state.historyUnsupported ? '电脑端暂不支持加载更早消息，请更新电脑端插件。'
+      : !canLoad ? '已到会话开头' : offline ? '等待连接电脑端后可加载。'
+      : failed ? '未能加载历史消息，请重试。' : gap ? '中间有尚未加载的消息' : ''
+    button.hidden = !canLoad
+    button.dataset.beforeSeq = String(beforeSeq)
+    button.setAttribute('aria-disabled', String(offline || Boolean(state.historyRequest)))
+    if (button.textContent !== label) button.textContent = label
+    if (status.textContent !== hint) status.textContent = hint
+  }
 }
 
 function isUnread(reading) {
@@ -1488,7 +1625,7 @@ function isChatAtTail() {
 
 function updateLatestButton() {
   const button = document.getElementById('btn-latest')
-  if (button) button.hidden = isChatAtTail()
+  if (button) button.hidden = !state.browsingHistory && isChatAtTail()
 }
 
 function scheduleReadAcknowledgement() {
@@ -1501,7 +1638,7 @@ function scheduleReadAcknowledgement() {
     const throughTurn = reading?.completedTurn
     if (generation !== sessionViewGeneration || state.view !== 'session' || !sessionId || !state.activeSessionReady ||
         !state.hostOnline || document.visibilityState !== 'visible' || !document.hasFocus() || state.sheet ||
-        document.querySelector('.lightbox') || !isChatAtTail() ||
+        document.querySelector('.lightbox') || state.browsingHistory || !isChatAtTail() ||
         !(throughTurn > reading?.readTurn) || throughTurn > state.renderedThroughTurn || readAck?.sessionId === sessionId) return
     const ack = { sessionId }
     readAck = ack
@@ -1532,7 +1669,11 @@ function updateUi(reason) {
       updateSessionQueue()
     }
     if (state.mountedView !== 'session') mountSessionScreen()
-    else if (reason === 'status') updateSessionTopbarAndSendBtn()
+    else if (reason === 'status') {
+      updateSessionTopbarAndSendBtn()
+      updateHistoryControls()
+      updateSessionUsage()
+    }
   } else {
     renderOverviewView()
   }
@@ -2067,12 +2208,17 @@ function mountSessionScreen() {
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="btn-history-jump" type="button" class="icon-btn" aria-label="查看更早消息" title="查看更早消息" hidden>历史</button>
           <button id="btn-diff" class="icon-btn">Diff</button>
           <button id="btn-stop" class="icon-btn danger" style="display:none">停止</button>
         </div>
       </div>
 
-      <div id="chat-scroll" class="chat-scroll">
+      <div id="chat-scroll" class="chat-scroll" tabindex="-1" aria-label="会话消息">
+        <div id="history-start" class="history-controls" tabindex="-1" hidden>
+          <button type="button" class="history-load-btn" aria-describedby="history-start-hint">加载更早消息</button>
+          <div id="history-start-hint" class="history-hint" role="status"></div>
+        </div>
         <div id="session-messages" style="display:flex;flex-direction:column;gap:12px"></div>
         <div id="session-stream"></div>
       </div>
@@ -2110,6 +2256,7 @@ function mountSessionScreen() {
             <button id="btn-paste-img" class="composer-choice" type="button">${composerIcon('<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>')}粘贴图片</button>
           </div>
         </div>
+        <div id="session-usage" class="composer-usage" aria-label="会话用量（费用为美元估算）"></div>
       </div>
 
       <div id="sheet-root"></div>
@@ -2138,7 +2285,12 @@ function mountSessionScreen() {
   }, { passive: true })
 
   // Tap chat area to dismiss keyboard cleanly
-  document.getElementById('chat-scroll')?.addEventListener('click', () => {
+  document.getElementById('chat-scroll')?.addEventListener('click', (event) => {
+    const load = event.target.closest('.history-load-btn')
+    if (load) {
+      if (load.getAttribute('aria-disabled') !== 'true') void loadOlderHistory(Number(load.dataset.beforeSeq))
+      return
+    }
     const active = document.activeElement
     if (active && active.id === 'prompt-input') active.blur()
   })
@@ -2150,11 +2302,31 @@ function mountSessionScreen() {
   const preserveInputFocus = (event) => {
     if (event.button === 0 && document.activeElement?.id === 'prompt-input') event.preventDefault()
   }
+  for (const event of ['pointerdown', 'mousedown']) {
+    document.getElementById('chat-scroll').addEventListener(event, (e) => {
+      if (e.target.closest('.history-load-btn')) preserveInputFocus(e)
+    })
+    document.getElementById('btn-history-jump').addEventListener(event, preserveInputFocus)
+  }
+  document.getElementById('btn-history-jump').addEventListener('click', (event) => {
+    const target = document.querySelector('.history-controls:not([hidden])')
+    const scroll = document.getElementById('chat-scroll')
+    if (!scroll || !target) return
+    state.browsingHistory = true
+    scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top
+    if (event.detail === 0 && document.activeElement?.id !== 'prompt-input') {
+      (target.querySelector('button:not([hidden])') || target).focus({ preventScroll: true })
+    }
+    updateLatestButton()
+  })
   // Keep the existing focus before the tap can dismiss the keyboard. Click
   // still handles activation, including keyboard and assistive technology.
   latestBtn.addEventListener('pointerdown', preserveInputFocus)
   latestBtn.addEventListener('mousedown', preserveInputFocus)
-  latestBtn.addEventListener('click', () => scrollChatBottom(true))
+  latestBtn.addEventListener('click', () => {
+    state.browsingHistory = false
+    scrollChatBottom(true)
+  })
   document.getElementById('session-queue-list').addEventListener('click', (event) => {
     const button = event.target.closest('[data-unqueue]')
     if (button) void withdrawQueuedItem(button.dataset.unqueue, button)
@@ -2201,14 +2373,10 @@ function mountSessionScreen() {
 
   let draftTimer = null
   let draftRevision = 0
-  const autoResize = () => {
-    ta.style.height = 'auto'
-    ta.style.height = `${Math.min(140, Math.max(28, ta.scrollHeight))}px`
-    updateSessionTopbarAndSendBtn()
-  }
   ta.addEventListener('input', () => {
     draftRevision++
-    autoResize()
+    ta.dataset.edited = 'true'
+    resizePromptInput(ta)
     clearTimeout(draftTimer)
     const sid = state.activeSessionId
     if (!sid) return
@@ -2339,7 +2507,7 @@ function mountSessionScreen() {
         clearTimeout(draftTimer)
         pendingDraftWrites.delete(sessionId)
         ta.value = ''
-        autoResize()
+        resizePromptInput(ta)
         cacheDelete('drafts', sessionId)
       }
       state.pendingImages = state.pendingImages.filter((image) => !sentImages.includes(image))
@@ -2364,9 +2532,41 @@ function mountSessionScreen() {
 
   updateSessionTopbarAndSendBtn()
   updateSessionMessages()
+  updateHistoryControls()
   updateSessionStream()
   updateSessionActionDock()
   updateImagePreviewRow()
+  updateSessionUsage()
+}
+
+function applySessionUsage(usage) {
+  if (Number.isSafeInteger(usage?.throughSeq) && usage.throughSeq >= (state.activeUsage?.throughSeq ?? -1)) {
+    state.activeUsage = usage
+  }
+  updateSessionUsage()
+}
+
+function updateSessionUsage() {
+  const footer = document.getElementById('session-usage')
+  if (!footer) return
+  const atTail = !state.browsingHistory && isChatAtTail()
+  const fields = formatSessionUsage(state.activeUsage, {
+    loading: state.hostOnline && !state.activeSessionReady && !state.errorBanner,
+    stale: !state.hostOnline || !state.activeSessionReady || Boolean(state.errorBanner),
+  })
+  const html = fields.map((text) => `<span>${esc(text)}</span>`).join('')
+  if (footer.innerHTML === html) return
+  footer.innerHTML = html
+  if (atTail) scrollChatBottom(true)
+  updateLatestButton()
+}
+
+function resizePromptInput(ta) {
+  const atTail = !state.browsingHistory && isChatAtTail()
+  ta.style.height = 'auto'
+  ta.style.height = `${Math.min(140, Math.max(28, ta.scrollHeight))}px`
+  updateSessionTopbarAndSendBtn()
+  if (atTail) scrollChatBottom(true)
 }
 
 function updateSessionTopbarAndSendBtn() {
@@ -2540,7 +2740,7 @@ function buildCleanDisplayBlocks(items) {
 
   const flushSteps = () => {
     if (stepBuf.length > 0) {
-      blocks.push({ kind: 'steps-group', steps: stepBuf })
+      blocks.push({ kind: 'steps-group', seq: stepBuf.at(-1).seq, steps: stepBuf })
       stepBuf = []
     }
   }
@@ -2594,13 +2794,21 @@ function buildCleanDisplayBlocks(items) {
 function updateSessionMessages() {
   const box = document.getElementById('session-messages')
   if (!box) return
-  const blocks = buildCleanDisplayBlocks(state.items)
+  const blocks = historySections(state.items, state.historyRanges).flatMap(({ items, from }, i) => [
+    ...(i ? [{ kind: 'gap', seq: from }] : []), ...buildCleanDisplayBlocks(items),
+  ])
   if (blocks.length === 0) {
     box.innerHTML = `<div style="text-align:center;color:var(--text-2);margin-top:40px">${state.errorBanner ? esc(state.errorBanner) : '暂无消息，开始对话吧'}</div>`
     return
   }
 
-  box.innerHTML = blocks.map((b) => {
+  const render = (b) => {
+    if (b.kind === 'gap') {
+      return `<div class="history-controls history-gap" data-before-seq="${b.seq}" tabindex="-1">
+        <button type="button" class="history-load-btn" aria-describedby="history-gap-${b.seq}">补齐中间消息</button>
+        <div id="history-gap-${b.seq}" class="history-hint" role="status"></div>
+      </div>`
+    }
     if (b.kind === 'user') {
       return `<div class="msg msg-user"><div class="msg-body">${renderMarkdown(b.text)}</div></div>`
     }
@@ -2611,11 +2819,11 @@ function updateSessionMessages() {
         if (st.kind === 'assistant') {
           const names = (st.toolCalls || []).map((t) => t.name)
           toolNames.push(...names)
-          return `<div class="step-item">${st.reasoning ? `<div style="margin-bottom:4px;opacity:0.85">${esc(st.reasoning.slice(0, 300))}</div>` : ''}${names.map((n) => `<span class="tool-chip">⚙ ${esc(n)}</span>`).join('')}</div>`
+          return `<div class="step-item" data-history-key="step-${esc(st.seq)}">${st.reasoning ? `<div style="margin-bottom:4px;opacity:0.85">${esc(st.reasoning.slice(0, 300))}</div>` : ''}${names.map((n) => `<span class="tool-chip">⚙ ${esc(n)}</span>`).join('')}</div>`
         }
         if (st.kind === 'tool-result') {
           if (st.isError) errCount += 1
-          return `<div class="step-item" style="${st.isError ? 'color:#fca5a5' : ''}">${st.isError ? '✗ 失败' : '✓ 输出'}<pre>${esc((st.text || '').slice(0, 1000))}</pre></div>`
+          return `<div class="step-item" data-history-key="step-${esc(st.seq)}" style="${st.isError ? 'color:#fca5a5' : ''}">${st.isError ? '✗ 失败' : '✓ 输出'}<pre>${esc((st.text || '').slice(0, 1000))}</pre></div>`
         }
         return ''
       }).join('')
@@ -2649,11 +2857,43 @@ function updateSessionMessages() {
       `
     }
     return ''
-  }).join('')
+  }
 
-  box.querySelectorAll('[data-open-diff]').forEach((el) => {
-    el.addEventListener('click', () => openDiffSheet(Number(el.dataset.openDiff)))
-  })
+  // Reuse untouched bubbles, diagrams and details. Key groups by their last
+  // step so prepending can extend the group without discarding its open state.
+  const oldNodes = new Map([...box.children].map((el) => [el.dataset.historyKey, el]))
+  const oldOpenStep = new Set([...box.querySelectorAll('.steps-group[open] [data-history-key]')].map((el) => el.dataset.historyKey))
+  let next = box.firstElementChild
+  for (const b of blocks) {
+    const key = `${b.kind}-${b.seq}`
+    let node = oldNodes.get(key)
+    const signature = JSON.stringify(b)
+    if (node?.historySignature !== signature) {
+      const template = document.createElement('template')
+      template.innerHTML = render(b)
+      const replacement = template.content.firstElementChild
+      replacement.dataset.historyKey = key
+      replacement.historySignature = signature
+      if (node?.querySelector('.thinking-box[open]')) replacement.querySelector('.thinking-box')?.setAttribute('open', '')
+      if (b.kind === 'steps-group') {
+        replacement.open = node?.open || b.steps.some((step) => oldOpenStep.has(`step-${step.seq}`))
+      }
+      if (node) {
+        if (next === node) next = replacement
+        node.replaceWith(replacement)
+      }
+      node = replacement
+      if (b.kind === 'workspace-changes') node.addEventListener('click', () => openDiffSheet(b.seq))
+    }
+    if (node !== next) box.insertBefore(node, next)
+    next = node.nextElementSibling
+  }
+  while (next) {
+    const later = next.nextElementSibling
+    next.remove()
+    next = later
+  }
+
   hydrateMermaidDiagrams(box)
 }
 
@@ -3144,12 +3384,16 @@ if (window.visualViewport) {
   const syncViewport = () => {
     const app = document.getElementById('app')
     if (!app) return
+    const atTail = state.view === 'session' && !state.browsingHistory && isChatAtTail()
     const vv = window.visualViewport
     app.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`
     app.style.height = `${Math.round(vv.height)}px`
     app.classList.toggle('kb-open', vv.height < window.innerHeight - 120)
     if (window.scrollY !== 0) window.scrollTo(0, 0)
-    if (state.view === 'session') scrollChatBottom()
+    if (state.view === 'session') {
+      updateHistoryControls()
+      scrollChatBottom(atTail)
+    }
   }
   window.visualViewport.addEventListener('resize', syncViewport)
   window.visualViewport.addEventListener('scroll', syncViewport)
@@ -3187,5 +3431,8 @@ else {
 window.matchMedia?.('(prefers-color-scheme: light)')?.addEventListener?.('change', () => {
   mermaidSvgCache.clear()
   if (window.mermaid) configureMermaidTheme(window.mermaid)
-  if (state.view === 'session') updateSessionMessages()
+  if (state.view === 'session') {
+    for (const card of document.querySelectorAll('#session-messages .mermaid-card')) delete card.dataset.mDone
+    hydrateMermaidDiagrams(document.getElementById('session-messages'))
+  }
 })
