@@ -11,6 +11,7 @@ import { SESSION_SWIPE_WIDTH, swipeAxis, swipeOffset, swipeRevealed } from './se
 import { composerActions } from './composer-actions.js?v=32'
 import { addHistoryRange, applySessionOpenHistory, cachedHistoryTail, historyRange, historySections, mergeItemsBySeq } from './session-history.js?v=33'
 import { formatSessionUsage } from './session-usage.js?v=33'
+import { copyCodeText, renderCodeBlock } from './code-copy.js?v=34'
 
 const STORAGE_KEY = 'dsh_mobile_remote_pairing_v1'
 const HKDF_SALT = new TextEncoder().encode('dsh-mobile-remote-v1')
@@ -442,7 +443,7 @@ function isTableSep(line) {
   return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c))
 }
 
-function renderMarkdown(text) {
+function renderMarkdown(text, { copyFences = false } = {}) {
   const raw = String(text || '').replace(/\r\n/g, '\n')
   const fences = []
   const withPlaceholders = raw.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -454,7 +455,7 @@ function renderMarkdown(text) {
       const cached = mermaidSvgCache.get(`${isLightTheme() ? "light" : "dark"}:${cleanCode}`)
       fences.push(`<div class="mermaid-card" data-m-id="${mId}"><div class="mermaid-head"><span>📊 Mermaid 图表</span><span>点击放大查看 ⤢</span></div><div class="mermaid-render">${cached || '<span style="color:var(--text-2);font-size:12px">图表渲染中...</span>'}</div></div>`)
     } else {
-      fences.push(`<pre><code>${esc(cleanCode)}</code></pre>`)
+      fences.push(renderCodeBlock(esc(cleanCode), { copy: copyFences }))
     }
     return `\n\u0000FENCE${idx}\u0000\n`
   })
@@ -2284,8 +2285,17 @@ function mountSessionScreen() {
     if (dx > 72 && dy < 70) returnToOverview()
   }, { passive: true })
 
-  // Tap chat area to dismiss keyboard cleanly
+  // Handle message actions before an ordinary chat tap dismisses the keyboard.
   document.getElementById('chat-scroll')?.addEventListener('click', (event) => {
+    const copy = event.target.closest('.msg-code-copy')
+    if (copy) {
+      const block = copy.closest('.msg-code-block')
+      const status = block.querySelector('.msg-code-status')
+      status.textContent = ''
+      const text = block.querySelector('pre > code')?.textContent
+      void copyCodeText(text, navigator.clipboard).then((message) => { status.textContent = message })
+      return
+    }
     const load = event.target.closest('.history-load-btn')
     if (load) {
       if (load.getAttribute('aria-disabled') !== 'true') void loadOlderHistory(Number(load.dataset.beforeSeq))
@@ -2304,7 +2314,7 @@ function mountSessionScreen() {
   }
   for (const event of ['pointerdown', 'mousedown']) {
     document.getElementById('chat-scroll').addEventListener(event, (e) => {
-      if (e.target.closest('.history-load-btn')) preserveInputFocus(e)
+      if (e.target.closest('.history-load-btn, .msg-code-copy')) preserveInputFocus(e)
     })
     document.getElementById('btn-history-jump').addEventListener(event, preserveInputFocus)
   }
@@ -2810,7 +2820,7 @@ function updateSessionMessages() {
       </div>`
     }
     if (b.kind === 'user') {
-      return `<div class="msg msg-user"><div class="msg-body">${renderMarkdown(b.text)}</div></div>`
+      return `<div class="msg msg-user"><div class="msg-body">${renderMarkdown(b.text, { copyFences: true })}</div></div>`
     }
     if (b.kind === 'steps-group') {
       const toolNames = []
@@ -2845,7 +2855,7 @@ function updateSessionMessages() {
         <div class="msg msg-assistant">
           ${b.model ? `<div class="msg-meta">${esc(b.model)}${b.interrupted ? ' · 已中断' : ''}</div>` : ''}
           ${think}
-          <div class="msg-body">${renderMarkdown(b.text)}</div>
+          <div class="msg-body">${renderMarkdown(b.text, { copyFences: true })}</div>
         </div>
       `
     }
